@@ -8,9 +8,10 @@ type Props = {
   sessionId: string;
   sessionName: string;
   onClose: () => void;
+  className?: string;
 };
 
-export default function NotepadPanel({ sessionId, sessionName, onClose }: Props) {
+export default function NotepadPanel({ sessionId, sessionName, onClose, className }: Props) {
   const [text, setText] = useState('');
   const [saved, setSaved] = useState('');
   const [loading, setLoading] = useState(true);
@@ -44,7 +45,7 @@ export default function NotepadPanel({ sessionId, sessionName, onClose }: Props)
       title="Notepad"
       subtitle={sessionName}
       onClose={onClose}
-      className="left-3 top-16 w-96"
+      className={className || 'left-3 top-16 w-96'}
       bodyClassName="h-72 p-0"
       actions={
         <Button

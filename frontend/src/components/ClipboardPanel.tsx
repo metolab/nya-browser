@@ -11,6 +11,7 @@ type Props = {
   onAutoChange: (value: boolean) => void;
   ready: boolean;
   busy: boolean;
+  readOnly?: boolean;
   permission: 'unknown' | 'granted' | 'denied';
   status: string;
   onPull: () => Promise<void>;
@@ -25,6 +26,7 @@ export default function ClipboardPanel({
   onAutoChange,
   ready,
   busy,
+  readOnly = false,
   permission,
   status,
   onPull,
@@ -40,20 +42,29 @@ export default function ClipboardPanel({
         <Switch
           id="clip-auto"
           size="sm"
-          checked={auto}
-          disabled={!ready}
+          checked={!readOnly && auto}
+          disabled={!ready || readOnly}
           onCheckedChange={onAutoChange}
         />
       </div>
       <Textarea
         className="min-h-16 text-xs"
         value={text}
+        readOnly={readOnly}
         disabled={!ready || busy}
-        placeholder={ready ? '本地与远程剪贴板会自动同步' : '打开窗口后可用'}
+        placeholder={
+          !ready
+            ? '打开窗口后可用'
+            : readOnly
+              ? '观看模式下仅支持读取远程剪贴板'
+              : '本地与远程剪贴板会自动同步'
+        }
         onChange={(e) => onTextChange(e.target.value)}
       />
-      <p className="text-[11px] text-muted-foreground">{ready ? status : '打开窗口后可用'}</p>
-      {permission === 'denied' ? (
+      <p className="text-[11px] text-muted-foreground">
+        {!ready ? '打开窗口后可用' : readOnly ? `只读 · ${status}` : status}
+      </p>
+      {!readOnly && permission === 'denied' ? (
         <Button
           size="sm"
           variant="outline"
@@ -82,7 +93,7 @@ export default function ClipboardPanel({
         </Button>
         <Button
           size="sm"
-          disabled={!ready || busy}
+          disabled={!ready || busy || readOnly}
           onClick={() => {
             void onPush().catch((err) => {
               toast.error(err instanceof Error ? err.message : String(err));

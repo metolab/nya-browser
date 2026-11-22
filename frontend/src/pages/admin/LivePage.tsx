@@ -1,23 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { ChevronDownIcon, EyeIcon, MousePointer2Icon } from 'lucide-react';
-import type { LiveSession, SessionWindow } from '@nya/shared';
+import { ChevronDownIcon, EyeIcon } from 'lucide-react';
+import type { LiveSession, Session, SessionWindow } from '@nya/shared';
 import { api } from '../../api/client';
-import VncViewer from '../../components/VncViewer';
-import { vncWindowExtra } from '../../lib/vnc';
+import LiveViewerModal from './LiveViewerModal';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 
-type ViewTarget = { sessionId: string; window: SessionWindow; name: string };
+type ViewTarget = {
+  session: Session;
+  windowId: string;
+  windowSnapshot: SessionWindow;
+};
 
 function windowSize(w: SessionWindow) {
   const width = w.width > 0 ? w.width : 1280;
@@ -28,7 +23,6 @@ function windowSize(w: SessionWindow) {
 export default function LivePage() {
   const [rows, setRows] = useState<LiveSession[]>([]);
   const [view, setView] = useState<ViewTarget | null>(null);
-  const [control, setControl] = useState(false);
 
   const load = useCallback(async () => {
     const data = await api.live();
@@ -41,7 +35,7 @@ export default function LivePage() {
     return () => window.clearInterval(t);
   }, [load]);
 
-  const geom = view ? windowSize(view.window) : { width: 1280, height: 720 };
+  const liveMatch = view ? rows.find((r) => r.session.id === view.session.id) || null : null;
 
   return (
     <div className="flex flex-col gap-4 p-6">
@@ -111,8 +105,11 @@ export default function LivePage() {
                             size="sm"
                             variant="outline"
                             onClick={() => {
-                              setControl(false);
-                              setView({ sessionId: r.session.id, window: w, name: r.session.name });
+                              setView({
+                                session: r.session,
+                                windowId: w.id,
+                                windowSnapshot: w,
+                              });
                             }}
                           >
                             <EyeIcon />
@@ -136,59 +133,28 @@ export default function LivePage() {
         ))}
       </div>
 
-      <Dialog
-        open={Boolean(view)}
-        onOpenChange={(open: boolean) => {
-          if (!open) {
-            setView(null);
-            setControl(false);
-          }
-        }}
-      >
-        <DialogContent
-          className="flex w-auto max-h-[calc(100vh-2rem)] max-w-[calc(100vw-2rem)] flex-col gap-3 overflow-hidden sm:max-w-none"
-          style={{ width: `min(${geom.width + 32}px, calc(100vw - 2rem))` }}
-        >
-          <DialogHeader>
-            <DialogTitle>{view ? `观看 ${view.name}` : '观看'}</DialogTitle>
-            <DialogDescription>
-              {view
-                ? `${view.window.ownerUsername || view.window.id} · ${geom.width}×${geom.height}`
-                : ''}
-            </DialogDescription>
-          </DialogHeader>
-          {view ? (
-            <div
-              className="min-h-0 w-full flex-1 overflow-hidden bg-black"
-              style={{ aspectRatio: `${geom.width} / ${geom.height}` }}
-            >
-              <VncViewer
-                sessionId={view.sessionId}
-                subId={vncWindowExtra(view.window.id)}
-                focused
-                title={view.name}
-                remoteWidth={geom.width}
-                remoteHeight={geom.height}
-                viewOnly={!control}
-                resizeRemote={false}
-                onFocus={() => undefined}
-              />
-            </div>
-          ) : null}
-          <DialogFooter className="sm:justify-between">
-            <p className="self-center text-xs text-muted-foreground">
-              {control ? '已开启操控（仅鼠标和键盘）' : '当前为观看模式，不会改变会话分辨率'}
-            </p>
-            <Button
-              variant={control ? 'outline' : 'default'}
-              onClick={() => setControl((v) => !v)}
-            >
-              <MousePointer2Icon />
-              {control ? '停止操控' : '开启操控'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {view ? (
+        <LiveViewerModal
+          session={liveMatch?.session || view.session}
+          windows={liveMatch?.windows || []}
+          windowId={view.windowId}
+          windowSnapshot={view.windowSnapshot}
+          onSelectWindow={(nextWindowId) => {
+            const nextWin = liveMatch?.windows.find((w) => w.id === nextWindowId);
+            setView((cur) =>
+              cur
+                ? {
+                    ...cur,
+                    windowId: nextWindowId,
+                    windowSnapshot: nextWin || cur.windowSnapshot,
+                  }
+                : null,
+            );
+          }}
+          onRefreshLive={load}
+          onClose={() => setView(null)}
+        />
+      ) : null}
     </div>
   );
 }

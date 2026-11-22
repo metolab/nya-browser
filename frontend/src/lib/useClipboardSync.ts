@@ -31,10 +31,12 @@ export function useClipboardSync(opts: {
   sessionId?: string;
   subId?: string | null;
   enabled: boolean;
+  defaultAuto?: boolean;
+  readOnly?: boolean;
 }) {
-  const { sessionId, subId = null, enabled } = opts;
+  const { sessionId, subId = null, enabled, defaultAuto = true, readOnly = false } = opts;
   const [text, setText] = useState('');
-  const [auto, setAuto] = useState(true);
+  const [auto, setAuto] = useState(defaultAuto);
   const [busy, setBusy] = useState(false);
   const [permission, setPermission] = useState<'unknown' | 'granted' | 'denied'>('unknown');
   const [status, setStatus] = useState('未同步');
@@ -42,7 +44,8 @@ export function useClipboardSync(opts: {
   const lastRef = useRef('');
   const lastLocalReadRef = useRef<string | null>(null);
   const textRef = useRef('');
-  const autoRef = useRef(true);
+  const autoRef = useRef(defaultAuto);
+  const readOnlyRef = useRef(readOnly);
   const permissionRef = useRef<'unknown' | 'granted' | 'denied'>('unknown');
   const localReadDisabledRef = useRef(false);
   const typingRef = useRef(false);
@@ -63,6 +66,7 @@ export function useClipboardSync(opts: {
   sessionRef.current = sessionId;
   subRef.current = subId;
   autoRef.current = auto;
+  readOnlyRef.current = readOnly;
   textRef.current = text;
   permissionRef.current = permission;
 
@@ -115,11 +119,12 @@ export function useClipboardSync(opts: {
 
   const pushRemote = useCallback(
     (value: string, mode: 'auto' | 'manual', opts?: { pendingFlush?: boolean }) => {
+      if (readOnlyRef.current) return Promise.resolve();
       const queuedSid = sessionRef.current;
       const queuedSub = subRef.current;
       const queuedCancelEpoch = cancelEpochRef.current;
       const run = async () => {
-        if (!queuedSid) return;
+        if (!queuedSid || readOnlyRef.current) return;
         if (sessionRef.current !== queuedSid || !sameSub(subRef.current, queuedSub)) return;
         if (cancelEpochRef.current !== queuedCancelEpoch) return;
         const next = normalizeClip(value, lastRef.current);
@@ -248,7 +253,7 @@ export function useClipboardSync(opts: {
 
   const flushLocal = useCallback(
     async (opts?: { forceRead?: boolean; ignoreLastLocal?: boolean }) => {
-      if (!sessionRef.current) return;
+      if (!sessionRef.current || readOnlyRef.current) return;
       if (pendingLocalRef.current) {
         await pushRemote(pendingLocalRef.current, autoRef.current ? 'auto' : 'manual', {
           pendingFlush: true,
@@ -299,7 +304,7 @@ export function useClipboardSync(opts: {
   }, [flushRemote]);
 
   const push = useCallback(async () => {
-    if (!sessionRef.current) return;
+    if (!sessionRef.current || readOnlyRef.current) return;
     setBusy(true);
     try {
       await pushRemote(textRef.current, 'manual');
@@ -309,6 +314,7 @@ export function useClipboardSync(opts: {
   }, [pushRemote]);
 
   const requestPermission = useCallback(async () => {
+    if (readOnlyRef.current) return;
     try {
       const local = await readLocalClipboard();
       localReadDisabledRef.current = false;
@@ -328,12 +334,13 @@ export function useClipboardSync(opts: {
 
   const onTextChange = useCallback(
     (next: string) => {
+      if (readOnlyRef.current) return;
       typingRef.current = true;
       applyText(next, false);
       window.clearTimeout(pushTimer.current);
       pushTimer.current = window.setTimeout(() => {
         typingRef.current = false;
-        if (!autoRef.current) return;
+        if (!autoRef.current || readOnlyRef.current) return;
         void pushRemote(next, 'auto').catch(() => undefined);
       }, 280);
     },
@@ -359,7 +366,7 @@ export function useClipboardSync(opts: {
   }, [applyText, enabled, sessionId, subId, updatePermission]);
 
   useEffect(() => {
-    if (!enabled || !sessionId || !auto) return undefined;
+    if (!enabled || !sessionId || !auto || readOnly) return undefined;
     let cancelled = false;
 
     const tickRemote = async () => {
@@ -414,7 +421,15 @@ export function useClipboardSync(opts: {
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
     };
-  }, [applyText, auto, enabled, flushLocal, flushRemote, pushRemote, sessionId, subId]);
+  }, [applyText, auto, enabled, flushLocal, flushRemote, pushRemote, readOnly, sessionId, subId]);
+
+  useEffect(() => {
+    if (!readOnly) return;
+    cancelEpochRef.current += 1;
+    pendingLocalRef.current = null;
+    window.clearTimeout(pushTimer.current);
+    typingRef.current = false;
+  }, [readOnly]);
 
   useEffect(
     () => () => {
@@ -426,6 +441,7 @@ export function useClipboardSync(opts: {
 
   const pushFromPaste = useCallback(
     async (value: string) => {
+      if (readOnlyRef.current) return;
       const next = normalizeClip(value, lastRef.current);
       if (next == null) return;
       applyText(next, false);
