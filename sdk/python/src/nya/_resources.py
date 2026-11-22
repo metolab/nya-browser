@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
 from urllib.parse import quote
 
 from ._errors import ConflictError, NotFoundError
-from ._models import CdpEndpoint, Group, Proxy, Record, RuntimeInfo
+from ._models import CdpEndpoint, Group, Proxy, ProxyTestResult, Record, RuntimeInfo
 from ._session import AsyncSession, Session
-from ._transport import AsyncTransport, SyncTransport, camelize
+from ._transport import _UNSET, AsyncTransport, SyncTransport, _UnsetType, camelize
 
 if TYPE_CHECKING:
     from ._client import AsyncNya, Nya
@@ -46,6 +47,57 @@ def _session_list_params(
     return params
 
 
+def _session_payload(
+    *,
+    name: Union[str, _UnsetType] = _UNSET,
+    description: Union[str, _UnsetType] = _UNSET,
+    notepad: Union[str, _UnsetType] = _UNSET,
+    group_id: Union[str, None, _UnsetType] = _UNSET,
+    proxy_id: Union[str, None, _UnsetType] = _UNSET,
+    custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+    timezone: Union[str, _UnsetType] = _UNSET,
+    chrome_language: Union[str, _UnsetType] = _UNSET,
+    gpu_profile: Union[str, _UnsetType] = _UNSET,
+    webrtc_mode: Union[str, _UnsetType] = _UNSET,
+    geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+    os_type: Union[str, _UnsetType] = _UNSET,
+    windows_release: Union[str, _UnsetType] = _UNSET,
+    hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+    device_memory: Union[int, _UnsetType] = _UNSET,
+    fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+    home_url: Union[str, _UnsetType] = _UNSET,
+    idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+    webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+    extra: Dict[str, Any],
+) -> Dict[str, Any]:
+    fields: Dict[str, Any] = dict(extra)
+    named = {
+        "name": name,
+        "description": description,
+        "notepad": notepad,
+        "group_id": group_id,
+        "proxy_id": proxy_id,
+        "custom_proxy": custom_proxy,
+        "timezone": timezone,
+        "chrome_language": chrome_language,
+        "gpu_profile": gpu_profile,
+        "webrtc_mode": webrtc_mode,
+        "geo": geo,
+        "os": os_type,
+        "windows_release": windows_release,
+        "hardware_concurrency": hardware_concurrency,
+        "device_memory": device_memory,
+        "fingerprint": fingerprint,
+        "home_url": home_url,
+        "idle_timeout_minutes": idle_timeout_minutes,
+        "webauthn": webauthn,
+    }
+    for key, val in named.items():
+        if val is not _UNSET:
+            fields[key] = val
+    return camelize(fields, max_depth=3)
+
+
 def _proxy_test_body(timeout_ms: Optional[int], target_url: Optional[str]) -> Dict[str, Any]:
     body: Dict[str, Any] = {}
     if timeout_ms is not None:
@@ -55,18 +107,60 @@ def _proxy_test_body(timeout_ms: Optional[int], target_url: Optional[str]) -> Di
     return body
 
 
-def _parse_proxy_test(data: Dict[str, Any]) -> Record:
+def _parse_proxy_test(data: Dict[str, Any]) -> ProxyTestResult:
     result = dict(data.get("result") or {})
     if "target" in data and data["target"] is not None:
         result["target"] = data["target"]
-    return Record(result)
+    return ProxyTestResult(result)
 
 
-def _archive_file(archive: ArchiveInput) -> Tuple[str, bytes]:
+def _open_archive_upload(archive: ArchiveInput, stack: ExitStack) -> Tuple[str, Any]:
     if isinstance(archive, tuple):
         return archive
     p = Path(archive)
-    return p.name, p.read_bytes()
+    fh = stack.enter_context(open(p, "rb"))
+    return p.name, fh
+
+
+def _split_group_path(path: Union[str, Sequence[str]], *, sep: str = "/") -> List[str]:
+    if isinstance(path, str):
+        raw_parts = path.split(sep)
+    else:
+        raw_parts = list(path)
+    parts = [str(part).strip() for part in raw_parts if str(part).strip()]
+    if not parts:
+        raise ValueError("group path cannot be empty")
+    return parts
+
+
+def _group_path_of(groups: Sequence[Group], group_id: str, *, sep: str = "/") -> str:
+    by_id = {g.id: g for g in groups}
+    cur = by_id.get(group_id)
+    if cur is None:
+        raise NotFoundError(f"Group not found: {group_id}", status=404)
+    parts: List[str] = []
+    seen: set[str] = set()
+    while cur is not None:
+        if cur.id in seen:
+            break
+        seen.add(cur.id)
+        parts.append(cur.name)
+        cur = by_id.get(cur.parent_id) if cur.parent_id else None
+    parts.reverse()
+    return sep.join(parts)
+
+
+def _group_find_by_path(groups: Sequence[Group], path: Union[str, Sequence[str]], *, sep: str = "/") -> Optional[Group]:
+    parts = _split_group_path(path, sep=sep)
+    by_parent_name = {(g.parent_id, g.name): g for g in groups}
+    parent_id: Optional[str] = None
+    found: Optional[Group] = None
+    for seg in parts:
+        found = by_parent_name.get((parent_id, seg))
+        if found is None:
+            return None
+        parent_id = found.id
+    return found
 
 
 # =========================================================================
@@ -131,16 +225,106 @@ class SessionsResource:
             raise ConflictError(f"Multiple sessions named {ref!r} ({ids}); specify an id", status=409)
         return matches[0]
 
-    def create(self, name: str, **fields: Any) -> Session:
-        body = camelize({"name": name, **fields}, max_depth=3)
+    def create(
+        self,
+        name: str,
+        *,
+        description: Union[str, _UnsetType] = _UNSET,
+        notepad: Union[str, _UnsetType] = _UNSET,
+        group_id: Union[str, None, _UnsetType] = _UNSET,
+        proxy_id: Union[str, None, _UnsetType] = _UNSET,
+        custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+        timezone: Union[str, _UnsetType] = _UNSET,
+        chrome_language: Union[str, _UnsetType] = _UNSET,
+        gpu_profile: Union[str, _UnsetType] = _UNSET,
+        webrtc_mode: Union[str, _UnsetType] = _UNSET,
+        geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        os: Union[str, _UnsetType] = _UNSET,
+        windows_release: Union[str, _UnsetType] = _UNSET,
+        hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+        device_memory: Union[int, _UnsetType] = _UNSET,
+        fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        home_url: Union[str, _UnsetType] = _UNSET,
+        idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+        webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        **extra: Any,
+    ) -> Session:
+        body = _session_payload(
+            name=name,
+            description=description,
+            notepad=notepad,
+            group_id=group_id,
+            proxy_id=proxy_id,
+            custom_proxy=custom_proxy,
+            timezone=timezone,
+            chrome_language=chrome_language,
+            gpu_profile=gpu_profile,
+            webrtc_mode=webrtc_mode,
+            geo=geo,
+            os_type=os,
+            windows_release=windows_release,
+            hardware_concurrency=hardware_concurrency,
+            device_memory=device_memory,
+            fingerprint=fingerprint,
+            home_url=home_url,
+            idle_timeout_minutes=idle_timeout_minutes,
+            webauthn=webauthn,
+            extra=extra,
+        )
         return self._t.call("POST", "/sessions", json=body, parse=lambda d: self._session(d["session"]))
 
-    def update(self, session_id: str, **fields: Any) -> Session:
+    def update(
+        self,
+        session_id: str,
+        *,
+        name: Union[str, _UnsetType] = _UNSET,
+        description: Union[str, _UnsetType] = _UNSET,
+        notepad: Union[str, _UnsetType] = _UNSET,
+        group_id: Union[str, None, _UnsetType] = _UNSET,
+        proxy_id: Union[str, None, _UnsetType] = _UNSET,
+        custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+        timezone: Union[str, _UnsetType] = _UNSET,
+        chrome_language: Union[str, _UnsetType] = _UNSET,
+        gpu_profile: Union[str, _UnsetType] = _UNSET,
+        webrtc_mode: Union[str, _UnsetType] = _UNSET,
+        geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        os: Union[str, _UnsetType] = _UNSET,
+        windows_release: Union[str, _UnsetType] = _UNSET,
+        hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+        device_memory: Union[int, _UnsetType] = _UNSET,
+        fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        home_url: Union[str, _UnsetType] = _UNSET,
+        idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+        webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        **extra: Any,
+    ) -> Session:
         """Patch a session. A running browser restarts when launch settings change."""
+        body = _session_payload(
+            name=name,
+            description=description,
+            notepad=notepad,
+            group_id=group_id,
+            proxy_id=proxy_id,
+            custom_proxy=custom_proxy,
+            timezone=timezone,
+            chrome_language=chrome_language,
+            gpu_profile=gpu_profile,
+            webrtc_mode=webrtc_mode,
+            geo=geo,
+            os_type=os,
+            windows_release=windows_release,
+            hardware_concurrency=hardware_concurrency,
+            device_memory=device_memory,
+            fingerprint=fingerprint,
+            home_url=home_url,
+            idle_timeout_minutes=idle_timeout_minutes,
+            webauthn=webauthn,
+            extra=extra,
+        )
         return self._t.call(
             "PATCH",
             f"/sessions/{_q(session_id)}",
-            json=camelize(fields, max_depth=3),
+            json=body,
             parse=lambda d: self._session(d["session"]),
         )
 
@@ -184,7 +368,7 @@ class SessionsResource:
         *,
         timeout_ms: Optional[int] = None,
         target_url: Optional[str] = None,
-    ) -> Record:
+    ) -> ProxyTestResult:
         """Probe the proxy the session runs with and keep the exit result."""
         body = _proxy_test_body(timeout_ms, target_url)
         return self._t.call(
@@ -210,13 +394,14 @@ class SessionsResource:
 
     def import_(self, archive: ArchiveInput) -> Session:
         """Import a session archive exported via :meth:`Session.export` (admin only)."""
-        name, content = _archive_file(archive)
-        return self._t.call(
-            "POST",
-            "/sessions/import",
-            files={"file": (name, content)},
-            parse=lambda d: self._session(d["session"]),
-        )
+        with ExitStack() as stack:
+            name, content = _open_archive_upload(archive, stack)
+            return self._t.call(
+                "POST",
+                "/sessions/import",
+                files={"file": (name, content)},
+                parse=lambda d: self._session(d["session"]),
+            )
 
 
 class ProxiesResource:
@@ -268,7 +453,7 @@ class ProxiesResource:
         *,
         timeout_ms: Optional[int] = None,
         target_url: Optional[str] = None,
-    ) -> Record:
+    ) -> ProxyTestResult:
         """Probe a saved proxy: latency, exit IP, location, and optional target URL."""
         body = _proxy_test_body(timeout_ms, target_url)
         return self._t.call(
@@ -287,7 +472,7 @@ class ProxiesResource:
         timeout_ms: Optional[int] = None,
         target_url: Optional[str] = None,
         **fields: Any,
-    ) -> Record:
+    ) -> ProxyTestResult:
         """Probe an unsaved proxy."""
         payload = {"type": type, "host": host, "port": port, **fields}
         if timeout_ms is not None:
@@ -320,6 +505,43 @@ class GroupsResource:
 
     def delete(self, group_id: str) -> None:
         self._t.call("DELETE", f"/groups/{_q(group_id)}", parse=_none)
+
+    def find_by_path(
+        self,
+        path: Union[str, Sequence[str]],
+        *,
+        sep: str = "/",
+        groups: Optional[Sequence[Group]] = None,
+    ) -> Optional[Group]:
+        """Find a nested group by slash-separated path (or segment list), returning None if missing."""
+        items = list(groups) if groups is not None else self.list()
+        return _group_find_by_path(items, path, sep=sep)
+
+    def ensure_path(self, path: Union[str, Sequence[str]], *, sep: str = "/") -> Group:
+        """Ensure every folder along ``path`` exists, creating missing levels in order."""
+        parts = _split_group_path(path, sep=sep)
+        by_parent_name: Dict[Tuple[Optional[str], str], Group] = {(g.parent_id, g.name): g for g in self.list()}
+        parent_id: Optional[str] = None
+        current: Optional[Group] = None
+        for seg in parts:
+            current = by_parent_name.get((parent_id, seg))
+            if current is None:
+                current = self.create(seg, parent_id=parent_id)
+                by_parent_name[(parent_id, seg)] = current
+            parent_id = current.id
+        assert current is not None
+        return current
+
+    def path_of(
+        self,
+        group_id: str,
+        *,
+        sep: str = "/",
+        groups: Optional[Sequence[Group]] = None,
+    ) -> str:
+        """Return the full nested path (e.g. ``'google/mi-3m'``) for ``group_id``."""
+        items = list(groups) if groups is not None else self.list()
+        return _group_path_of(items, group_id, sep=sep)
 
 
 # =========================================================================
@@ -382,15 +604,105 @@ class AsyncSessionsResource:
             raise ConflictError(f"Multiple sessions named {ref!r} ({ids}); specify an id", status=409)
         return matches[0]
 
-    async def create(self, name: str, **fields: Any) -> AsyncSession:
-        body = camelize({"name": name, **fields}, max_depth=3)
+    async def create(
+        self,
+        name: str,
+        *,
+        description: Union[str, _UnsetType] = _UNSET,
+        notepad: Union[str, _UnsetType] = _UNSET,
+        group_id: Union[str, None, _UnsetType] = _UNSET,
+        proxy_id: Union[str, None, _UnsetType] = _UNSET,
+        custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+        timezone: Union[str, _UnsetType] = _UNSET,
+        chrome_language: Union[str, _UnsetType] = _UNSET,
+        gpu_profile: Union[str, _UnsetType] = _UNSET,
+        webrtc_mode: Union[str, _UnsetType] = _UNSET,
+        geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        os: Union[str, _UnsetType] = _UNSET,
+        windows_release: Union[str, _UnsetType] = _UNSET,
+        hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+        device_memory: Union[int, _UnsetType] = _UNSET,
+        fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        home_url: Union[str, _UnsetType] = _UNSET,
+        idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+        webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        **extra: Any,
+    ) -> AsyncSession:
+        body = _session_payload(
+            name=name,
+            description=description,
+            notepad=notepad,
+            group_id=group_id,
+            proxy_id=proxy_id,
+            custom_proxy=custom_proxy,
+            timezone=timezone,
+            chrome_language=chrome_language,
+            gpu_profile=gpu_profile,
+            webrtc_mode=webrtc_mode,
+            geo=geo,
+            os_type=os,
+            windows_release=windows_release,
+            hardware_concurrency=hardware_concurrency,
+            device_memory=device_memory,
+            fingerprint=fingerprint,
+            home_url=home_url,
+            idle_timeout_minutes=idle_timeout_minutes,
+            webauthn=webauthn,
+            extra=extra,
+        )
         return await self._t.call("POST", "/sessions", json=body, parse=lambda d: self._session(d["session"]))
 
-    async def update(self, session_id: str, **fields: Any) -> AsyncSession:
+    async def update(
+        self,
+        session_id: str,
+        *,
+        name: Union[str, _UnsetType] = _UNSET,
+        description: Union[str, _UnsetType] = _UNSET,
+        notepad: Union[str, _UnsetType] = _UNSET,
+        group_id: Union[str, None, _UnsetType] = _UNSET,
+        proxy_id: Union[str, None, _UnsetType] = _UNSET,
+        custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+        timezone: Union[str, _UnsetType] = _UNSET,
+        chrome_language: Union[str, _UnsetType] = _UNSET,
+        gpu_profile: Union[str, _UnsetType] = _UNSET,
+        webrtc_mode: Union[str, _UnsetType] = _UNSET,
+        geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        os: Union[str, _UnsetType] = _UNSET,
+        windows_release: Union[str, _UnsetType] = _UNSET,
+        hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+        device_memory: Union[int, _UnsetType] = _UNSET,
+        fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        home_url: Union[str, _UnsetType] = _UNSET,
+        idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+        webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        **extra: Any,
+    ) -> AsyncSession:
+        body = _session_payload(
+            name=name,
+            description=description,
+            notepad=notepad,
+            group_id=group_id,
+            proxy_id=proxy_id,
+            custom_proxy=custom_proxy,
+            timezone=timezone,
+            chrome_language=chrome_language,
+            gpu_profile=gpu_profile,
+            webrtc_mode=webrtc_mode,
+            geo=geo,
+            os_type=os,
+            windows_release=windows_release,
+            hardware_concurrency=hardware_concurrency,
+            device_memory=device_memory,
+            fingerprint=fingerprint,
+            home_url=home_url,
+            idle_timeout_minutes=idle_timeout_minutes,
+            webauthn=webauthn,
+            extra=extra,
+        )
         return await self._t.call(
             "PATCH",
             f"/sessions/{_q(session_id)}",
-            json=camelize(fields, max_depth=3),
+            json=body,
             parse=lambda d: self._session(d["session"]),
         )
 
@@ -434,7 +746,7 @@ class AsyncSessionsResource:
         *,
         timeout_ms: Optional[int] = None,
         target_url: Optional[str] = None,
-    ) -> Record:
+    ) -> ProxyTestResult:
         body = _proxy_test_body(timeout_ms, target_url)
         return await self._t.call(
             "POST",
@@ -458,13 +770,14 @@ class AsyncSessionsResource:
         )
 
     async def import_(self, archive: ArchiveInput) -> AsyncSession:
-        name, content = _archive_file(archive)
-        return await self._t.call(
-            "POST",
-            "/sessions/import",
-            files={"file": (name, content)},
-            parse=lambda d: self._session(d["session"]),
-        )
+        with ExitStack() as stack:
+            name, content = _open_archive_upload(archive, stack)
+            return await self._t.call(
+                "POST",
+                "/sessions/import",
+                files={"file": (name, content)},
+                parse=lambda d: self._session(d["session"]),
+            )
 
 
 class AsyncProxiesResource:
@@ -514,7 +827,7 @@ class AsyncProxiesResource:
         *,
         timeout_ms: Optional[int] = None,
         target_url: Optional[str] = None,
-    ) -> Record:
+    ) -> ProxyTestResult:
         body = _proxy_test_body(timeout_ms, target_url)
         return await self._t.call(
             "POST",
@@ -532,7 +845,7 @@ class AsyncProxiesResource:
         timeout_ms: Optional[int] = None,
         target_url: Optional[str] = None,
         **fields: Any,
-    ) -> Record:
+    ) -> ProxyTestResult:
         payload = {"type": type, "host": host, "port": port, **fields}
         if timeout_ms is not None:
             payload["timeout_ms"] = int(timeout_ms)
@@ -562,3 +875,37 @@ class AsyncGroupsResource:
 
     async def delete(self, group_id: str) -> None:
         await self._t.call("DELETE", f"/groups/{_q(group_id)}", parse=_none)
+
+    async def find_by_path(
+        self,
+        path: Union[str, Sequence[str]],
+        *,
+        sep: str = "/",
+        groups: Optional[Sequence[Group]] = None,
+    ) -> Optional[Group]:
+        items = list(groups) if groups is not None else await self.list()
+        return _group_find_by_path(items, path, sep=sep)
+
+    async def ensure_path(self, path: Union[str, Sequence[str]], *, sep: str = "/") -> Group:
+        parts = _split_group_path(path, sep=sep)
+        by_parent_name: Dict[Tuple[Optional[str], str], Group] = {(g.parent_id, g.name): g for g in await self.list()}
+        parent_id: Optional[str] = None
+        current: Optional[Group] = None
+        for seg in parts:
+            current = by_parent_name.get((parent_id, seg))
+            if current is None:
+                current = await self.create(seg, parent_id=parent_id)
+                by_parent_name[(parent_id, seg)] = current
+            parent_id = current.id
+        assert current is not None
+        return current
+
+    async def path_of(
+        self,
+        group_id: str,
+        *,
+        sep: str = "/",
+        groups: Optional[Sequence[Group]] = None,
+    ) -> str:
+        items = list(groups) if groups is not None else await self.list()
+        return _group_path_of(items, group_id, sep=sep)

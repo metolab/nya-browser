@@ -125,19 +125,27 @@ sessionsRouter.post(
       if (!parsed.success) {
         return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid' });
       }
-      if (parsed.data.source === 'x11' && req.user?.role !== 'admin') {
-        const winId = parsed.data.window || 'main';
+      const winId = parsed.data.window || 'main';
+      let canX11 = true;
+      if (req.user?.role !== 'admin') {
         const win = getWindow(req.params.id, winId);
         if (win && win.ownerUserId && win.ownerUserId !== req.user?.id) {
-          return res.status(403).json({ error: 'Forbidden' });
+          canX11 = false;
         }
         if (winId !== 'main' && !canAccessWindow(req.params.id, winId, req.user)) {
-          return res.status(403).json({ error: 'Forbidden' });
+          canX11 = false;
         }
       }
-      const { buffer, contentType, targetId } = await captureSessionScreenshot(req.params.id, parsed.data);
+      if (parsed.data.source === 'x11' && !canX11) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+      const { buffer, contentType, targetId, sourceUsed } = await captureSessionScreenshot(req.params.id, {
+        ...parsed.data,
+        allowX11Fallback: canX11,
+      });
       res.setHeader('Content-Type', contentType);
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Nya-Screenshot-Source', sourceUsed);
       if (targetId) res.setHeader('X-Nya-Target-Id', targetId);
       res.send(buffer);
     } catch (err) {

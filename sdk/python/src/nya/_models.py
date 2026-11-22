@@ -105,6 +105,71 @@ class CdpEndpoint:
         return f"{url}?{urlencode({'token': self.api_key})}" if with_token else url
 
 
+class ProxyTargetResult(Record):
+    """Result of probing a target URL through a proxy."""
+
+    @property
+    def url(self) -> str:
+        return str(self._data.get("url") or "")
+
+    @property
+    def ok(self) -> bool:
+        return bool(self._data.get("ok"))
+
+    @property
+    def status(self) -> Optional[int]:
+        return self._data.get("status")
+
+    @property
+    def latency_ms(self) -> Optional[int]:
+        return self._data.get("latencyMs")
+
+    @property
+    def final_url(self) -> Optional[str]:
+        return self._data.get("finalUrl")
+
+    @property
+    def error(self) -> Optional[str]:
+        return self._data.get("error")
+
+
+class ProxyTestResult(Record):
+    """Result of probing a proxy (exit trace and optional target URL)."""
+
+    @property
+    def ok(self) -> bool:
+        return bool(self._data.get("ok"))
+
+    @property
+    def latency_ms(self) -> Optional[int]:
+        return self._data.get("latencyMs")
+
+    @property
+    def exit_ip(self) -> Optional[str]:
+        return self._data.get("exitIp")
+
+    @property
+    def loc(self) -> Optional[str]:
+        return self._data.get("loc")
+
+    @property
+    def colo(self) -> Optional[str]:
+        return self._data.get("colo")
+
+    @property
+    def region(self) -> Optional[str]:
+        return self._data.get("region")
+
+    @property
+    def error(self) -> Optional[str]:
+        return self._data.get("error")
+
+    @property
+    def target(self) -> Optional[ProxyTargetResult]:
+        raw = self._data.get("target")
+        return ProxyTargetResult(raw) if isinstance(raw, dict) else None
+
+
 class ProxySummary(Record):
     """Credential-free summary of a session's active proxy."""
 
@@ -145,9 +210,9 @@ class ProxySummary(Record):
         return self._data.get("lastTestAt")
 
     @property
-    def last_test(self) -> Optional[Record]:
+    def last_test(self) -> Optional[ProxyTestResult]:
         raw = self._data.get("lastTest")
-        return Record(raw) if isinstance(raw, dict) else None
+        return ProxyTestResult(raw) if isinstance(raw, dict) else None
 
 
 class Window(Record):
@@ -273,9 +338,9 @@ class Proxy(Record):
         return self._data.get("lastTestAt")
 
     @property
-    def last_test(self) -> Optional[Record]:
+    def last_test(self) -> Optional[ProxyTestResult]:
         raw = self._data.get("lastTest")
-        return Record(raw) if isinstance(raw, dict) else None
+        return ProxyTestResult(raw) if isinstance(raw, dict) else None
 
 
 class Group(Record):
@@ -518,3 +583,84 @@ class PasskeyEvent(Record):
     @property
     def actor(self) -> str:
         return str(self._data.get("actor") or "")
+
+
+class PasskeyWaitResult(Record):
+    """Result returned by :meth:`PasskeysResource.wait` and :attr:`PasskeyExpectation.value`."""
+
+    @property
+    def event(self) -> Optional[PasskeyEvent]:
+        raw = self._data.get("event")
+        return PasskeyEvent(raw) if isinstance(raw, dict) else None
+
+    @property
+    def passkey(self) -> Optional[Passkey]:
+        raw = self._data.get("passkey")
+        return Passkey(raw) if isinstance(raw, dict) else None
+
+    @property
+    def timed_out(self) -> bool:
+        return bool(self._data.get("timedOut"))
+
+    @property
+    def cursor(self) -> int:
+        return int(self._data.get("cursor") or 0)
+
+
+class WebAuthnStatus(Record):
+    """Virtual authenticator configuration and runtime attachment status for a session."""
+
+    @property
+    def webauthn(self) -> Record:
+        raw = self._data.get("webauthn")
+        return Record(raw) if isinstance(raw, dict) else Record({})
+
+    @property
+    def runtime(self) -> Record:
+        raw = self._data.get("runtime")
+        return Record(raw) if isinstance(raw, dict) else Record({})
+
+    @property
+    def enabled(self) -> bool:
+        cfg = self._data.get("webauthn")
+        if isinstance(cfg, dict) and "enabled" in cfg:
+            return bool(cfg.get("enabled"))
+        return bool(self._data.get("enabled"))
+
+    @property
+    def provider(self) -> str:
+        cfg = self._data.get("webauthn")
+        if isinstance(cfg, dict) and cfg.get("provider") is not None:
+            return str(cfg.get("provider") or "")
+        return str(self._data.get("provider") or "")
+
+    @property
+    def options(self) -> Record:
+        cfg = self._data.get("webauthn")
+        raw = cfg.get("options") if isinstance(cfg, dict) else self._data.get("options")
+        return Record(raw) if isinstance(raw, dict) else Record({})
+
+    @property
+    def attached(self) -> bool:
+        rt = self._data.get("runtime")
+        if isinstance(rt, dict) and "attached" in rt:
+            return bool(rt.get("attached"))
+        return bool(self._data.get("attached"))
+
+    @property
+    def tabs(self) -> int:
+        rt = self._data.get("runtime")
+        if isinstance(rt, dict) and rt.get("tabs") is not None:
+            return int(rt.get("tabs") or 0)
+        return int(self._data.get("tabs") or 0)
+
+    @property
+    def armed_tabs(self) -> int:
+        rt = self._data.get("runtime")
+        if isinstance(rt, dict) and rt.get("armedTabs") is not None:
+            return int(rt.get("armedTabs") or 0)
+        return int(self._data.get("armedTabs") or 0)
+
+    @property
+    def restarted(self) -> bool:
+        return bool(self._data.get("restarted"))

@@ -26,6 +26,7 @@ class Nya:
 
     ``base_url`` is the public URL including any ``BASE_PATH`` (e.g. ``https://host/nya-browser``).
     Both arguments fall back to ``NYA_BASE_URL`` / ``NYA_API_KEY`` and then ``~/.config/nya-browser/env``.
+    ``proxy`` and ``trust_env`` control the underlying ``httpx.Client`` used for HTTP API calls.
     """
 
     def __init__(
@@ -37,9 +38,19 @@ class Nya:
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
         verify: Any = True,
+        proxy: Optional[Any] = None,
+        trust_env: bool = True,
     ) -> None:
         base, key = resolve_config(base_url, api_key, env_file=env_file)
-        self._transport = SyncTransport(base, key, timeout=timeout, verify=verify, max_retries=max_retries)
+        self._transport = SyncTransport(
+            base,
+            key,
+            timeout=timeout,
+            verify=verify,
+            max_retries=max_retries,
+            proxy=proxy,
+            trust_env=trust_env,
+        )
         self.sessions = SessionsResource(self)
         self.proxies = ProxiesResource(self)
         self.groups = GroupsResource(self)
@@ -74,9 +85,19 @@ class AsyncNya:
         timeout: float = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
         verify: Any = True,
+        proxy: Optional[Any] = None,
+        trust_env: bool = True,
     ) -> None:
         base, key = resolve_config(base_url, api_key, env_file=env_file)
-        self._transport = AsyncTransport(base, key, timeout=timeout, verify=verify, max_retries=max_retries)
+        self._transport = AsyncTransport(
+            base,
+            key,
+            timeout=timeout,
+            verify=verify,
+            max_retries=max_retries,
+            proxy=proxy,
+            trust_env=trust_env,
+        )
         self.sessions = AsyncSessionsResource(self)
         self.proxies = AsyncProxiesResource(self)
         self.groups = AsyncGroupsResource(self)

@@ -83,59 +83,81 @@ function runXshot(env: NodeJS.ProcessEnv, timeoutMs = 10_000): Promise<Buffer> {
   });
 }
 
+async function captureX11Screenshot(
+  sessionId: string,
+  window?: string,
+): Promise<{ buffer: Buffer; contentType: string; targetId: string | null; sourceUsed: 'x11' }> {
+  const runtime = getRuntime(sessionId);
+  if (!runtime) throw new HttpError(409, 'Session is not running', { code: 'SESSION_NOT_RUNNING' });
+  const subId = window && window !== 'main' ? window : null;
+  const display = subId ? getSubRuntime(sessionId, subId)?.sub.display : runtime.display;
+  if (display == null) throw new HttpError(404, 'Window not found');
+  const buffer = await runXshot(sessionEnv(runtime, { DISPLAY: `:${display}` }));
+  return { buffer, contentType: 'image/png', targetId: null, sourceUsed: 'x11' };
+}
+
 export async function captureSessionScreenshot(
   sessionId: string,
   opts: {
     targetId?: string;
-    source?: 'cdp' | 'x11';
+    source?: 'cdp' | 'x11' | 'auto';
     format?: 'png' | 'jpeg' | 'webp';
     quality?: number;
     fullPage?: boolean;
     window?: string;
+    allowX11Fallback?: boolean;
   } = {},
-): Promise<{ buffer: Buffer; contentType: string; targetId: string | null }> {
+): Promise<{ buffer: Buffer; contentType: string; targetId: string | null; sourceUsed: 'cdp' | 'x11' }> {
   const source = opts.source || 'cdp';
   if (source === 'x11') {
-    const runtime = getRuntime(sessionId);
-    if (!runtime) throw new HttpError(409, 'Session is not running', { code: 'SESSION_NOT_RUNNING' });
-    const subId = opts.window && opts.window !== 'main' ? opts.window : null;
-    const display = subId ? getSubRuntime(sessionId, subId)?.sub.display : runtime.display;
-    if (display == null) throw new HttpError(404, 'Window not found');
-    const buffer = await runXshot(sessionEnv(runtime, { DISPLAY: `:${display}` }));
-    return { buffer, contentType: 'image/png', targetId: null };
+    return captureX11Screenshot(sessionId, opts.window);
   }
 
-  const port = sessionCdpPort(sessionId);
-  const targetId = await resolveTargetId(sessionId, opts.targetId);
-  const cdp = await ensureSessionCdp(sessionId, port, { timeoutMs: 8000 });
-  if (!cdp) {
-    throw new HttpError(503, 'Browser is not ready for CDP yet', { code: 'CDP_NOT_READY' });
-  }
-  let cdpSessionId: string;
   try {
-    cdpSessionId = await cdp.ensureTargetAttached(targetId, 5000);
+    const port = sessionCdpPort(sessionId);
+    const targetId = await resolveTargetId(sessionId, opts.targetId);
+    const cdp = await ensureSessionCdp(sessionId, port, { timeoutMs: 8000 });
+    if (!cdp) {
+      throw new HttpError(503, 'Browser is not ready for CDP yet', { code: 'CDP_NOT_READY' });
+    }
+    let cdpSessionId: string;
+    try {
+      cdpSessionId = await cdp.ensureTargetAttached(targetId, 5000);
+    } catch (err) {
+      throw new HttpError(404, err instanceof Error ? err.message : 'Target not found');
+    }
+    const format = opts.format || 'png';
+    const params: Record<string, unknown> = { format };
+    if (format !== 'png' && opts.quality !== undefined) {
+      params.quality = opts.quality;
+    }
+    if (opts.fullPage) {
+      params.captureBeyondViewport = true;
+      params.fromSurface = true;
+    }
+    let result: Record<string, unknown> | undefined;
+    try {
+      result = await cdp.call('Page.captureScreenshot', params, cdpSessionId, 15_000);
+    } catch (err) {
+      throw new HttpError(502, `Screenshot failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const data = typeof result?.data === 'string' ? result.data : '';
+    if (!data) throw new HttpError(502, 'Empty screenshot from browser');
+    const contentType = format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+    return { buffer: Buffer.from(data, 'base64'), contentType, targetId, sourceUsed: 'cdp' };
   } catch (err) {
-    throw new HttpError(404, err instanceof Error ? err.message : 'Target not found');
+    const canFallback =
+      source === 'auto' &&
+      opts.allowX11Fallback !== false &&
+      err instanceof HttpError &&
+      (err.status === 404 || err.status === 502 || err.status === 503);
+    if (!canFallback) throw err;
+    try {
+      return await captureX11Screenshot(sessionId, opts.window);
+    } catch {
+      throw err;
+    }
   }
-  const format = opts.format || 'png';
-  const params: Record<string, unknown> = { format };
-  if (format !== 'png' && opts.quality !== undefined) {
-    params.quality = opts.quality;
-  }
-  if (opts.fullPage) {
-    params.captureBeyondViewport = true;
-    params.fromSurface = true;
-  }
-  let result: Record<string, unknown> | undefined;
-  try {
-    result = await cdp.call('Page.captureScreenshot', params, cdpSessionId, 15_000);
-  } catch (err) {
-    throw new HttpError(502, `Screenshot failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  const data = typeof result?.data === 'string' ? result.data : '';
-  if (!data) throw new HttpError(502, 'Empty screenshot from browser');
-  const contentType = format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
-  return { buffer: Buffer.from(data, 'base64'), contentType, targetId };
 }
 
 /**

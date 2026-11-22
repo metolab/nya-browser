@@ -28,29 +28,37 @@ export type CdpTarget = {
 
 export const TARGET_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
-export function getCdpJson<T>(port: number, pathname: string, timeoutMs = 3000) {
-  return new Promise<T>((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: pathname, timeout: timeoutMs }, (res) => {
+export function requestCdpHttp(
+  port: number,
+  pathname: string,
+  opts: { method?: 'GET' | 'PUT'; timeoutMs?: number } = {},
+): Promise<{ status: number; contentType: string; body: string }> {
+  const method = opts.method || 'GET';
+  const timeoutMs = opts.timeoutMs ?? 3000;
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port, path: pathname, method, timeout: timeoutMs }, (res) => {
       let buf = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => {
         buf += chunk;
       });
       res.on('end', () => {
-        if ((res.statusCode || 0) >= 400) {
-          reject(new Error(`CDP HTTP ${res.statusCode}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(buf) as T);
-        } catch (err) {
-          reject(err);
-        }
+        const ct = typeof res.headers['content-type'] === 'string' ? res.headers['content-type'] : 'text/plain; charset=UTF-8';
+        resolve({ status: res.statusCode || 0, contentType: ct, body: buf });
       });
     });
     req.on('timeout', () => req.destroy(new Error('CDP timeout')));
     req.on('error', reject);
+    req.end();
   });
+}
+
+export async function getCdpJson<T>(port: number, pathname: string, timeoutMs = 3000) {
+  const res = await requestCdpHttp(port, pathname, { method: 'GET', timeoutMs });
+  if (res.status >= 400) {
+    throw new Error(`CDP HTTP ${res.status}`);
+  }
+  return JSON.parse(res.body) as T;
 }
 
 /** Local CDP port of a running session, or an HttpError the caller can surface. */

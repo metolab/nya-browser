@@ -4,24 +4,28 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nya-browser"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Python SDK for Nya Browser: manage sessions and proxies, and drive browsers over CDP."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
-  "httpx>=0.25",
+  "httpx>=0.26",
   "websockets>=13",
 ]
 
 [project.optional-dependencies]
 playwright = ["playwright>=1.40"]
 patchright = ["patchright>=1.40"]
+socks = ["httpx[socks]>=0.26"]
 
 [project.scripts]
 nya-browser = "nya.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/metolab/nya-browser"
+
+[tool.hatch.version]
+path = "src/nya/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/nya"]

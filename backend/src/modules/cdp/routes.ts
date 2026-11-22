@@ -1,15 +1,17 @@
 import { Router, type Request } from 'express';
 import { asyncHandler } from '../../http/util.js';
-import { assertSessionAccess, handleHttpError } from '../../http/access.js';
+import { HttpError, assertSessionAccess, handleHttpError } from '../../http/access.js';
 import {
   kickAllCdpClients,
   kickCdpClient,
   listCdpClients,
 } from '../../runtime/sessionManager.js';
 import {
+  TARGET_ID_RE,
   browserVersion,
   getCdpJson,
   publicCdpUrls,
+  requestCdpHttp,
   sessionCdpPort,
   type CdpTarget,
 } from './upstream.js';
@@ -81,6 +83,117 @@ cdpRouter.get(
           webSocketDebuggerUrl: urls.pageWsUrl(t.id),
         })),
       );
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+function parseNewTargetUrl(req: Request): string {
+  if (typeof req.query.url === 'string' && req.query.url.trim()) {
+    return req.query.url.trim();
+  }
+  const qIdx = req.originalUrl.indexOf('?');
+  if (qIdx < 0) return '';
+  const rawQuery = req.originalUrl.slice(qIdx + 1);
+  if (!rawQuery) return '';
+  // Chrome's /json/new?<url> convention passes the bare URL as the whole query string.
+  let candidate = '';
+  try {
+    candidate = decodeURIComponent(rawQuery).trim();
+  } catch {
+    candidate = rawQuery.trim();
+  }
+  if (/^(https?:\/\/|about:)/i.test(candidate)) {
+    return candidate;
+  }
+  return '';
+}
+
+function validateNewTargetUrl(raw: string): string {
+  if (!raw) return '';
+  if (raw.length > 2048) {
+    throw new HttpError(400, 'URL is too long');
+  }
+  if (raw === 'about:blank') return raw;
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    throw new HttpError(400, 'Invalid target URL');
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+    throw new HttpError(400, 'Target URL must use http, https, or about:blank');
+  }
+  return u.toString();
+}
+
+async function callCdpEndpoint(
+  port: number,
+  pathname: string,
+  preferred: 'GET' | 'PUT',
+): Promise<{ status: number; contentType: string; body: string }> {
+  const fallback: 'GET' | 'PUT' = preferred === 'PUT' ? 'GET' : 'PUT';
+  try {
+    const first = await requestCdpHttp(port, pathname, { method: preferred, timeoutMs: 5000 });
+    if (first.status === 405) {
+      return await requestCdpHttp(port, pathname, { method: fallback, timeoutMs: 5000 });
+    }
+    return first;
+  } catch {
+    throw new HttpError(503, 'Browser is not ready for CDP yet', { code: 'CDP_NOT_READY' });
+  }
+}
+
+cdpRouter.all(
+  '/json/new',
+  asyncHandler(async (req, res) => {
+    try {
+      if (req.method !== 'GET' && req.method !== 'PUT') {
+        return res.status(405).json({ error: 'Method not allowed' });
+      }
+      const id = sessionId(req);
+      const port = sessionCdpPort(id);
+      const urls = publicCdpUrls(req, id);
+      const targetUrl = validateNewTargetUrl(parseNewTargetUrl(req));
+      const upstreamPath = targetUrl ? `/json/new?${encodeURIComponent(targetUrl)}` : '/json/new';
+      const upstream = await callCdpEndpoint(port, upstreamPath, 'PUT');
+      if (upstream.status >= 400) {
+        return res.status(upstream.status).type(upstream.contentType).send(upstream.body);
+      }
+      let target: CdpTarget;
+      try {
+        target = JSON.parse(upstream.body) as CdpTarget;
+      } catch {
+        return res.status(502).json({ error: 'Invalid response from browser CDP' });
+      }
+      const { devtoolsFrontendUrl: _frontend, ...rest } = target;
+      res.json({
+        ...rest,
+        webSocketDebuggerUrl: urls.pageWsUrl(target.id),
+      });
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+cdpRouter.all(
+  ['/json/activate/:targetId', '/json/close/:targetId'],
+  asyncHandler(async (req, res) => {
+    try {
+      if (req.method !== 'GET' && req.method !== 'PUT') {
+        return res.status(405).json({ error: 'Method not allowed' });
+      }
+      const id = sessionId(req);
+      const port = sessionCdpPort(id);
+      const targetId = String(req.params.targetId || '');
+      if (!TARGET_ID_RE.test(targetId)) {
+        return res.status(400).json({ error: 'Invalid target id' });
+      }
+      const action = req.path.includes('/json/close/') ? 'close' : 'activate';
+      const upstream = await callCdpEndpoint(port, `/json/${action}/${encodeURIComponent(targetId)}`, 'GET');
+      res.status(upstream.status).type(upstream.contentType).send(upstream.body);
     } catch (err) {
       handleHttpError(err, res);
     }

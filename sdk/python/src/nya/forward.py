@@ -12,6 +12,7 @@ import json
 import logging
 from http import HTTPStatus
 from typing import Any, Optional
+from urllib.parse import quote
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import ServerConnection, serve
@@ -22,6 +23,10 @@ from ._client import AsyncNya
 from ._errors import NyaError
 
 log = logging.getLogger("nya.forward")
+
+
+def _q(value: str) -> str:
+    return quote(str(value), safe="")
 
 
 class CdpForwarder:
@@ -56,29 +61,68 @@ class CdpForwarder:
         response.headers["Content-Type"] = "application/json; charset=UTF-8"
         return response
 
+    def _text(self, connection: ServerConnection, body: str, status: int = 200, content_type: str = "text/plain; charset=UTF-8") -> Response:
+        response = connection.respond(HTTPStatus(status), body)
+        del response.headers["Content-Type"]
+        response.headers["Content-Type"] = content_type
+        return response
+
     async def _process_request(self, connection: ServerConnection, request: Request) -> Optional[Response]:
-        path = request.path.split("?", 1)[0].rstrip("/")
+        raw_path, _, raw_query = request.path.partition("?")
+        path = raw_path.rstrip("/")
         if path.startswith("/devtools/"):
             return None
         local_ws = f"ws://{self.host}:{self.port}"
+        encoded_sid = _q(self.session_id)
         try:
             if path == "/json/version":
                 if self.start:
                     await self._endpoint()
-                data = await self.client._transport.call("GET", f"/sessions/{self.session_id}/cdp/json/version")
-                data["webSocketDebuggerUrl"] = f"{local_ws}/devtools/browser/{self.session_id}"
+                data = await self.client._transport.call("GET", f"/sessions/{encoded_sid}/cdp/json/version")
+                data["webSocketDebuggerUrl"] = f"{local_ws}/devtools/browser/{encoded_sid}"
                 return self._json(connection, data)
             if path in ("/json", "/json/list"):
-                targets = await self.client._transport.call("GET", f"/sessions/{self.session_id}/cdp/json/list")
+                if self.start:
+                    await self._endpoint()
+                targets = await self.client._transport.call("GET", f"/sessions/{encoded_sid}/cdp/json/list")
                 for t in targets:
-                    t["webSocketDebuggerUrl"] = f"{local_ws}/devtools/page/{t['id']}"
+                    t["webSocketDebuggerUrl"] = f"{local_ws}/devtools/page/{_q(t['id'])}"
                 return self._json(connection, targets)
+            if path == "/json/new":
+                if self.start:
+                    await self._endpoint()
+                upstream = f"/sessions/{encoded_sid}/cdp/json/new"
+                if raw_query:
+                    upstream = f"{upstream}?{raw_query}"
+                target = await self.client._transport.call("PUT", upstream, retry=False)
+                if isinstance(target, dict) and target.get("id"):
+                    target["webSocketDebuggerUrl"] = f"{local_ws}/devtools/page/{_q(target['id'])}"
+                return self._json(connection, target)
+            if path.startswith("/json/activate/"):
+                target_id = path[len("/json/activate/") :]
+                if not target_id or "/" in target_id:
+                    return self._json(connection, {"error": "Invalid target id"}, 400)
+                raw_body, headers = await self.client._transport.call_bytes(
+                    "GET", f"/sessions/{encoded_sid}/cdp/json/activate/{_q(target_id)}", retry=False
+                )
+                ct = headers.get("content-type", "text/plain; charset=UTF-8")
+                return self._text(connection, raw_body.decode("utf-8", errors="replace"), 200, ct)
+            if path.startswith("/json/close/"):
+                target_id = path[len("/json/close/") :]
+                if not target_id or "/" in target_id:
+                    return self._json(connection, {"error": "Invalid target id"}, 400)
+                raw_body, headers = await self.client._transport.call_bytes(
+                    "GET", f"/sessions/{encoded_sid}/cdp/json/close/{_q(target_id)}", retry=False
+                )
+                ct = headers.get("content-type", "text/plain; charset=UTF-8")
+                return self._text(connection, raw_body.decode("utf-8", errors="replace"), 200, ct)
         except NyaError as err:
             return self._json(connection, {"error": err.message, "code": err.code}, err.status or 502)
         return self._json(connection, {"error": "Not found"}, 404)
 
     async def _handle(self, local: ServerConnection) -> None:
-        path = local.request.path.split("?", 1)[0]
+        req = local.request
+        path = req.path.split("?", 1)[0] if req is not None else ""
         try:
             endpoint = await self._endpoint()
         except NyaError as err:
@@ -103,9 +147,12 @@ class CdpForwarder:
                 pass
 
         tasks = [asyncio.create_task(pump(local, remote)), asyncio.create_task(pump(remote, local))]
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in tasks:
-            task.cancel()
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         code = remote.close_code if remote.close_code and remote.close_code >= 4000 else 1000
         await remote.close()
         await local.close(code, remote.close_reason or "")

@@ -17,6 +17,16 @@ DEFAULT_MAX_RETRIES = 2
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 DEFAULT_ENV_FILE = Path.home() / ".config" / "nya-browser" / "env"
 
+
+class _UnsetType:
+    """Sentinel type to distinguish omitted optional arguments from explicit ``None``."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+_UNSET = _UnsetType()
+
 _CAMEL_RE = re.compile(r"_([a-z0-9])")
 
 
@@ -143,15 +153,25 @@ class SyncTransport(_BaseTransport):
         timeout: float,
         verify: Any,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        proxy: Optional[Any] = None,
+        trust_env: bool = True,
     ) -> None:
         super().__init__(base_url, api_key, max_retries=max_retries)
-        self.http = httpx.Client(
-            base_url=self.api_url,
-            headers=self.auth_headers,
-            timeout=timeout,
-            verify=verify,
-            follow_redirects=True,
-        )
+        self.timeout = timeout
+        self.verify = verify
+        self.proxy = proxy
+        self.trust_env = trust_env
+        client_kwargs: Dict[str, Any] = {
+            "base_url": self.api_url,
+            "headers": self.auth_headers,
+            "timeout": timeout,
+            "verify": verify,
+            "follow_redirects": True,
+            "trust_env": trust_env,
+        }
+        if proxy is not None:
+            client_kwargs["proxy"] = proxy
+        self.http = httpx.Client(**client_kwargs)
 
     def _request(self, method: str, path: str, *, retry: Optional[bool] = None, **kw: Any) -> httpx.Response:
         attempts = self._retries_for(method, retry) + 1
@@ -222,15 +242,25 @@ class AsyncTransport(_BaseTransport):
         timeout: float,
         verify: Any,
         max_retries: int = DEFAULT_MAX_RETRIES,
+        proxy: Optional[Any] = None,
+        trust_env: bool = True,
     ) -> None:
         super().__init__(base_url, api_key, max_retries=max_retries)
-        self.http = httpx.AsyncClient(
-            base_url=self.api_url,
-            headers=self.auth_headers,
-            timeout=timeout,
-            verify=verify,
-            follow_redirects=True,
-        )
+        self.timeout = timeout
+        self.verify = verify
+        self.proxy = proxy
+        self.trust_env = trust_env
+        client_kwargs: Dict[str, Any] = {
+            "base_url": self.api_url,
+            "headers": self.auth_headers,
+            "timeout": timeout,
+            "verify": verify,
+            "follow_redirects": True,
+            "trust_env": trust_env,
+        }
+        if proxy is not None:
+            client_kwargs["proxy"] = proxy
+        self.http = httpx.AsyncClient(**client_kwargs)
 
     async def _request(self, method: str, path: str, *, retry: Optional[bool] = None, **kw: Any) -> httpx.Response:
         attempts = self._retries_for(method, retry) + 1

@@ -8,9 +8,9 @@ from collections import defaultdict
 from typing import Any, Awaitable, Callable, DefaultDict, Dict, List, Optional, Union
 
 from websockets.asyncio.client import ClientConnection, connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
-from ._errors import NyaError, SessionStoppedError
+from ._errors import CdpClientLimitError, NyaError, SessionStoppedError, error_from_response
 from ._models import CdpEndpoint
 
 CLOSE_SESSION_STOPPED = 4001
@@ -24,6 +24,33 @@ class CdpError(NyaError):
     pass
 
 
+def _translate_handshake_error(err: InvalidStatus, session_id: Optional[str] = None) -> NyaError:
+    status = getattr(err.response, "status_code", None)
+    raw_body = getattr(err.response, "body", b"") or b""
+    body: Dict[str, Any] = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+            if isinstance(parsed, dict):
+                body = parsed
+        except ValueError:
+            text = raw_body.decode("utf-8", errors="replace").strip()
+            if text:
+                body = {"error": text}
+    if status == 429 or body.get("code") == "CDP_CLIENT_LIMIT":
+        detail = body.get("error") or str(err)
+        prefix = f"CDP connection rejected (client limit reached) for session {session_id}: " if session_id else ""
+        return CdpClientLimitError(
+            f"{prefix}{detail}",
+            status=429,
+            code="CDP_CLIENT_LIMIT",
+            body=body,
+        )
+    if isinstance(status, int):
+        return error_from_response(status, body)
+    return CdpError(str(err))
+
+
 class CdpClient:
     """``async with CdpClient.connect(endpoint) as cdp: await cdp.send("Target.getTargets")``.
 
@@ -35,13 +62,14 @@ class CdpClient:
         self._next_id = 0
         self._pending: Dict[int, asyncio.Future] = {}
         self._handlers: DefaultDict[str, List[Handler]] = defaultdict(list)
+        self._handler_tasks: set[asyncio.Task[Any]] = set()
         self._closed_error: Optional[Exception] = None
         self._reader = asyncio.create_task(self._read())
 
     @classmethod
     def connect(cls, endpoint: CdpEndpoint, *, target_id: Optional[str] = None) -> "_Connector":
         url = endpoint.page_ws_url(target_id) if target_id else endpoint.ws_url
-        return _Connector(url, endpoint.headers)
+        return _Connector(url, endpoint.headers, session_id=endpoint.session_id)
 
     async def send(
         self,
@@ -73,8 +101,19 @@ class CdpClient:
             self._handlers[event].remove(handler)
 
     async def close(self) -> None:
-        await self._ws.close()
-        self._reader.cancel()
+        try:
+            await self._ws.close()
+        finally:
+            self._reader.cancel()
+            try:
+                await self._reader
+            except asyncio.CancelledError:
+                pass
+            if self._handler_tasks:
+                tasks = list(self._handler_tasks)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _read(self) -> None:
         try:
@@ -92,7 +131,9 @@ class CdpClient:
                 for handler in list(self._handlers.get(msg.get("method", ""), [])):
                     result = handler(msg.get("params", {}), msg.get("sessionId"))
                     if asyncio.iscoroutine(result):
-                        asyncio.ensure_future(result)
+                        task = asyncio.create_task(result)
+                        self._handler_tasks.add(task)
+                        task.add_done_callback(self._handler_tasks.discard)
         except ConnectionClosed:
             pass
         finally:
@@ -118,16 +159,20 @@ class CdpClient:
 
 
 class _Connector:
-    def __init__(self, url: str, headers: Dict[str, str]) -> None:
+    def __init__(self, url: str, headers: Dict[str, str], *, session_id: Optional[str] = None) -> None:
         self._url = url
         self._headers = headers
+        self._session_id = session_id
         self._client: Optional[CdpClient] = None
 
     def __await__(self):
         return self._open().__await__()
 
     async def _open(self) -> CdpClient:
-        ws = await connect(self._url, additional_headers=self._headers, max_size=None, ping_interval=20)
+        try:
+            ws = await connect(self._url, additional_headers=self._headers, max_size=None, ping_interval=20)
+        except InvalidStatus as err:
+            raise _translate_handshake_error(err, self._session_id) from err
         self._client = CdpClient(ws)
         return self._client
 

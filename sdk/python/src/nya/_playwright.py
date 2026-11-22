@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 from ._errors import CdpClientLimitError, NyaError
@@ -8,6 +9,8 @@ from ._errors import CdpClientLimitError, NyaError
 if TYPE_CHECKING:
     from ._models import CdpEndpoint
     from ._session import AsyncSession, Session
+
+log = logging.getLogger("nya.playwright")
 
 _DRIVERS = ("patchright", "playwright")
 
@@ -53,8 +56,14 @@ def _connect_browser(playwright: Any, endpoint: "CdpEndpoint", timeout: float) -
     )
 
 
-def connect_context(session: "Session", playwright: Any, timeout: float) -> Any:
-    endpoint = session.ensure_running(timeout=timeout)
+def connect_context(
+    session: "Session",
+    playwright: Any,
+    timeout: float,
+    *,
+    url: Optional[str] = None,
+) -> Any:
+    endpoint = session.ensure_running(url=url, timeout=timeout)
     try:
         browser = _connect_browser(playwright, endpoint, timeout)
     except Exception as err:
@@ -65,8 +74,14 @@ def connect_context(session: "Session", playwright: Any, timeout: float) -> Any:
     return _persistent_context(browser)
 
 
-async def connect_context_async(session: "AsyncSession", playwright: Any, timeout: float) -> Any:
-    endpoint = await session.ensure_running(timeout=timeout)
+async def connect_context_async(
+    session: "AsyncSession",
+    playwright: Any,
+    timeout: float,
+    *,
+    url: Optional[str] = None,
+) -> Any:
+    endpoint = await session.ensure_running(url=url, timeout=timeout)
     try:
         browser = await _connect_browser(playwright, endpoint, timeout)
     except Exception as err:
@@ -80,17 +95,33 @@ async def connect_context_async(session: "AsyncSession", playwright: Any, timeou
 class BrowserSession:
     """Synchronous ``with session.browser() as context`` manager."""
 
-    def __init__(self, session: "Session", *, driver: str, timeout: float) -> None:
+    def __init__(
+        self,
+        session: "Session",
+        *,
+        driver: str,
+        timeout: float,
+        url: Optional[str] = None,
+    ) -> None:
         self._session = session
         self._driver = driver
         self._timeout = timeout
+        self._url = url
         self._manager: Any = None
         self._playwright: Any = None
         self.endpoint: Optional[CdpEndpoint] = None
         self.browser: Optional[Any] = None
 
+    def _safe_stop_playwright(self) -> None:
+        if self._playwright is None:
+            return
+        try:
+            self._playwright.stop()
+        except Exception as err:  # noqa: BLE001
+            log.debug("ignoring playwright.stop() error during cleanup: %s", err)
+
     def __enter__(self) -> Any:
-        endpoint = self._session.ensure_running(timeout=self._timeout)
+        endpoint = self._session.ensure_running(url=self._url, timeout=self._timeout)
         self.endpoint = endpoint
         self._manager = load_driver(self._driver, False)()
         self._playwright = self._manager.start()
@@ -98,38 +129,61 @@ class BrowserSession:
             self.browser = _connect_browser(self._playwright, endpoint, self._timeout)
             return _persistent_context(self.browser)
         except Exception as err:
-            self._playwright.stop()
+            self._safe_stop_playwright()
             translated = _translate_connect_error(err, endpoint)
             if translated is not err:
                 raise translated from err
             raise
         except BaseException:
-            self._playwright.stop()
+            self._safe_stop_playwright()
             raise
 
     def __exit__(self, *exc: Any) -> None:
+        has_exc = bool(exc and exc[0] is not None)
         try:
             if self.browser is not None:
-                self.browser.close()
+                try:
+                    self.browser.close()
+                except Exception as err:  # noqa: BLE001
+                    log.debug("ignoring browser.close() error during cleanup: %s", err)
         finally:
             if self._playwright is not None:
-                self._playwright.stop()
+                if has_exc:
+                    self._safe_stop_playwright()
+                else:
+                    self._playwright.stop()
 
 
 class AsyncBrowserSession:
     """Asynchronous ``async with session.browser() as context`` manager."""
 
-    def __init__(self, session: "AsyncSession", *, driver: str, timeout: float) -> None:
+    def __init__(
+        self,
+        session: "AsyncSession",
+        *,
+        driver: str,
+        timeout: float,
+        url: Optional[str] = None,
+    ) -> None:
         self._session = session
         self._driver = driver
         self._timeout = timeout
+        self._url = url
         self._manager: Any = None
         self._playwright: Any = None
         self.endpoint: Optional[CdpEndpoint] = None
         self.browser: Optional[Any] = None
 
+    async def _safe_stop_playwright(self) -> None:
+        if self._playwright is None:
+            return
+        try:
+            await self._playwright.stop()
+        except Exception as err:  # noqa: BLE001
+            log.debug("ignoring playwright.stop() error during cleanup: %s", err)
+
     async def __aenter__(self) -> Any:
-        endpoint = await self._session.ensure_running(timeout=self._timeout)
+        endpoint = await self._session.ensure_running(url=self._url, timeout=self._timeout)
         self.endpoint = endpoint
         self._manager = load_driver(self._driver, True)()
         self._playwright = await self._manager.start()
@@ -137,19 +191,26 @@ class AsyncBrowserSession:
             self.browser = await _connect_browser(self._playwright, endpoint, self._timeout)
             return _persistent_context(self.browser)
         except Exception as err:
-            await self._playwright.stop()
+            await self._safe_stop_playwright()
             translated = _translate_connect_error(err, endpoint)
             if translated is not err:
                 raise translated from err
             raise
         except BaseException:
-            await self._playwright.stop()
+            await self._safe_stop_playwright()
             raise
 
     async def __aexit__(self, *exc: Any) -> None:
+        has_exc = bool(exc and exc[0] is not None)
         try:
             if self.browser is not None:
-                await self.browser.close()
+                try:
+                    await self.browser.close()
+                except Exception as err:  # noqa: BLE001
+                    log.debug("ignoring browser.close() error during cleanup: %s", err)
         finally:
             if self._playwright is not None:
-                await self._playwright.stop()
+                if has_exc:
+                    await self._safe_stop_playwright()
+                else:
+                    await self._playwright.stop()

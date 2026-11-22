@@ -5,12 +5,20 @@ import io
 import math
 import os
 import re
+import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, Union, cast
 from urllib.parse import quote
 
-from ._errors import ServiceUnavailableError, SessionNotRunningError
+from ._errors import (
+    BadRequestError,
+    NotFoundError,
+    NyaTimeoutError,
+    NyaTransportError,
+    ServiceUnavailableError,
+    SessionNotRunningError,
+)
 from ._models import (
     CdpClientInfo,
     CdpEndpoint,
@@ -18,14 +26,17 @@ from ._models import (
     PageSummary,
     Passkey,
     PasskeyEvent,
+    PasskeyWaitResult,
     ProxySummary,
+    ProxyTestResult,
     Record,
     RuntimeInfo,
     Tab,
+    WebAuthnStatus,
     Window,
 )
 from ._playwright import AsyncBrowserSession, BrowserSession, connect_context, connect_context_async
-from ._transport import AsyncTransport, SyncTransport, camelize
+from ._transport import _UNSET, AsyncTransport, SyncTransport, _UnsetType, camelize
 
 if TYPE_CHECKING:
     from ._client import AsyncNya, Nya
@@ -121,7 +132,66 @@ def _summary_body(target_id: Optional[str], max_text: int, max_elements: int) ->
 def _filename_from_headers(headers: Dict[str, str], fallback: str) -> str:
     disp = headers.get("content-disposition", "")
     match = _CONTENT_DISP_RE.search(disp)
-    return match.group(1) if match else fallback
+    raw = match.group(1) if match else fallback
+    safe = Path(raw).name
+    return safe or fallback
+
+
+def _prepare_export_dir(dest: Union[str, os.PathLike, None]) -> Tuple[Path, bool, Optional[Path]]:
+    """Return ``(tmp_dir, is_dir_target, explicit_path)`` for streaming export."""
+    if dest is None:
+        return Path.cwd(), True, None
+    raw_str = os.fspath(dest)
+    p = Path(dest)
+    ends_with_sep = isinstance(raw_str, str) and (raw_str.endswith("/") or (os.sep != "/" and raw_str.endswith(os.sep)))
+    if ends_with_sep or (p.exists() and p.is_dir()):
+        return p, True, p
+    return p.parent, False, p
+
+
+def _resolve_export_target(
+    tmp_dir: Path,
+    is_dir_target: bool,
+    explicit_path: Optional[Path],
+    headers: Dict[str, str],
+    session_id: str,
+) -> Path:
+    default_name = _filename_from_headers(headers, f"{session_id}.nya-session.tar.gz")
+    if is_dir_target or explicit_path is None:
+        return tmp_dir / default_name
+    return explicit_path
+
+
+def _resolve_download_target(remote_path: str, dest: Union[str, os.PathLike, None]) -> Path:
+    target = Path(dest) if dest is not None else Path.cwd()
+    if target.is_dir():
+        target = target / Path(remote_path).name
+    return target
+
+
+def _new_part_file(directory: Path, prefix: str) -> Tuple[Any, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    fh = tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=directory,
+        prefix=prefix,
+        suffix=".part",
+        delete=False,
+    )
+    return fh, Path(fh.name)
+
+
+def _cleanup_part_file(part_path: Path) -> None:
+    try:
+        part_path.unlink()
+    except OSError:
+        pass
+
+
+def _wait_http_timeout(chunk: int, remaining: float) -> float:
+    if remaining <= 0:
+        return 10.0
+    return max(2.0, min(float(chunk) + 15.0, remaining + 5.0))
 
 
 def _build_proxy_summary(data: Dict[str, Any]) -> ProxySummary:
@@ -313,8 +383,53 @@ class Session(_SessionBase):
         self._absorb_data(fresh)
         return self
 
-    def update(self, **fields: Any) -> "Session":
-        fresh = self._client.sessions.update(self.id, **fields)
+    def update(
+        self,
+        *,
+        name: Union[str, _UnsetType] = _UNSET,
+        description: Union[str, _UnsetType] = _UNSET,
+        notepad: Union[str, _UnsetType] = _UNSET,
+        group_id: Union[str, None, _UnsetType] = _UNSET,
+        proxy_id: Union[str, None, _UnsetType] = _UNSET,
+        custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+        timezone: Union[str, _UnsetType] = _UNSET,
+        chrome_language: Union[str, _UnsetType] = _UNSET,
+        gpu_profile: Union[str, _UnsetType] = _UNSET,
+        webrtc_mode: Union[str, _UnsetType] = _UNSET,
+        geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        os: Union[str, _UnsetType] = _UNSET,
+        windows_release: Union[str, _UnsetType] = _UNSET,
+        hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+        device_memory: Union[int, _UnsetType] = _UNSET,
+        fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        home_url: Union[str, _UnsetType] = _UNSET,
+        idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+        webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        **extra: Any,
+    ) -> "Session":
+        fresh = self._client.sessions.update(
+            self.id,
+            name=name,
+            description=description,
+            notepad=notepad,
+            group_id=group_id,
+            proxy_id=proxy_id,
+            custom_proxy=custom_proxy,
+            timezone=timezone,
+            chrome_language=chrome_language,
+            gpu_profile=gpu_profile,
+            webrtc_mode=webrtc_mode,
+            geo=geo,
+            os=os,
+            windows_release=windows_release,
+            hardware_concurrency=hardware_concurrency,
+            device_memory=device_memory,
+            fingerprint=fingerprint,
+            home_url=home_url,
+            idle_timeout_minutes=idle_timeout_minutes,
+            webauthn=webauthn,
+            **extra,
+        )
         self._absorb_data(fresh)
         return self
 
@@ -340,7 +455,7 @@ class Session(_SessionBase):
         self._absorb_data(fresh)
         return self
 
-    def test_proxy(self, *, timeout_ms: Optional[int] = None, target_url: Optional[str] = None) -> Record:
+    def test_proxy(self, *, timeout_ms: Optional[int] = None, target_url: Optional[str] = None) -> ProxyTestResult:
         return self._client.sessions.test_proxy(self.id, timeout_ms=timeout_ms, target_url=target_url)
 
     def regenerate_fingerprint(self) -> "Session":
@@ -385,14 +500,37 @@ class Session(_SessionBase):
         quality: Optional[int] = None,
         full_page: bool = False,
         window: Optional[str] = None,
+        fallback_x11: bool = False,
         save_to: Union[str, os.PathLike, None] = None,
     ) -> bytes:
-        """Capture a screenshot via server-side CDP (default) or X11 fallback."""
-        data, _headers = self._t.call_bytes(
-            "POST",
-            self._path("/screenshot"),
-            json=_screenshot_body(target_id, source, format, quality, full_page, window),
-        )
+        """Capture a screenshot via server-side CDP (default), X11, or ``auto``/``fallback_x11``."""
+        want_fallback = (fallback_x11 and source == "cdp") or source == "auto"
+        req_source = "auto" if want_fallback else source
+        try:
+            data, _headers = self._t.call_bytes(
+                "POST",
+                self._path("/screenshot"),
+                json=_screenshot_body(target_id, req_source, format, quality, full_page, window),
+            )
+        except BadRequestError:
+            if not want_fallback:
+                raise
+            # Older servers only accept "cdp" / "x11"; fall back client-side.
+            try:
+                data, _headers = self._t.call_bytes(
+                    "POST",
+                    self._path("/screenshot"),
+                    json=_screenshot_body(target_id, "cdp", format, quality, full_page, window),
+                )
+            except (ServiceUnavailableError, NotFoundError) as cdp_err:
+                try:
+                    data, _headers = self._t.call_bytes(
+                        "POST",
+                        self._path("/screenshot"),
+                        json=_screenshot_body(None, "x11", "png", None, False, window),
+                    )
+                except Exception:
+                    raise cdp_err from None
         if save_to is not None:
             dest = Path(save_to)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -433,13 +571,25 @@ class Session(_SessionBase):
                     raise
             time.sleep(0.5)
 
-    def connect(self, playwright: Any, *, timeout: float = 90.0) -> Any:
-        """Attach a sync Playwright/Patchright instance and return the persistent BrowserContext."""
-        return connect_context(self, playwright, timeout)
+    def connect(self, playwright: Any, *, url: Optional[str] = None, timeout: float = 90.0) -> Any:
+        """Attach a sync Playwright/Patchright instance and return the persistent BrowserContext.
 
-    def browser(self, *, driver: str = "auto", timeout: float = 90.0) -> BrowserSession:
-        """Context manager that starts Playwright/Patchright, connects, and yields the persistent context."""
-        return BrowserSession(self, driver=driver, timeout=timeout)
+        ``url`` is passed to ``ensure_running()`` and applies when the session is started from stopped state.
+        """
+        return connect_context(self, playwright, timeout, url=url)
+
+    def browser(
+        self,
+        *,
+        driver: str = "auto",
+        url: Optional[str] = None,
+        timeout: float = 90.0,
+    ) -> BrowserSession:
+        """Context manager that starts Playwright/Patchright, connects, and yields the persistent context.
+
+        ``url`` is passed to ``ensure_running()`` and applies when the session is started from stopped state.
+        """
+        return BrowserSession(self, driver=driver, timeout=timeout, url=url)
 
     def get_notepad(self) -> str:
         return self._t.call("GET", self._path("/notepad"), parse=lambda d: str(d.get("notepad", "")))
@@ -468,16 +618,19 @@ class Session(_SessionBase):
         )
 
     def export(self, dest: Union[str, os.PathLike, None] = None) -> Path:
-        """Export the session archive (admin only; stops the session if running)."""
-        buf = io.BytesIO()
-        headers = self._t.stream_to(self._path("/export"), None, buf.write)
-        default_name = _filename_from_headers(headers, f"{self.id}.nya-session.tar.gz")
-        target = Path(dest) if dest is not None else Path.cwd() / default_name
-        if target.exists() and target.is_dir():
-            target = target / default_name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(buf.getvalue())
-        return target
+        """Stream-export the session archive to disk via a temporary ``.part`` file (admin only)."""
+        tmp_dir, is_dir_target, explicit_path = _prepare_export_dir(dest)
+        fh, part_path = _new_part_file(tmp_dir, ".nya-export-")
+        try:
+            with fh:
+                headers = self._t.stream_to(self._path("/export"), None, fh.write)
+            target = _resolve_export_target(tmp_dir, is_dir_target, explicit_path, headers, self.id)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(part_path, target)
+            return target
+        except BaseException:
+            _cleanup_part_file(part_path)
+            raise
 
     def type_text(self, text: str, *, window: Optional[str] = None) -> None:
         """Type text through the X server (OS-level key events, no CDP involved)."""
@@ -570,13 +723,16 @@ class FilesResource:
         return buf.getvalue()
 
     def download(self, path: str, dest: Union[str, os.PathLike, None] = None) -> Path:
-        target = Path(dest) if dest is not None else Path.cwd()
-        if target.is_dir():
-            target = target / Path(path).name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "wb") as fh:
-            self._t.stream_to(f"{self._base}/download", {"path": path}, fh.write)
-        return target
+        target = _resolve_download_target(path, dest)
+        fh, part_path = _new_part_file(target.parent, ".nya-download-")
+        try:
+            with fh:
+                self._t.stream_to(f"{self._base}/download", {"path": path}, fh.write)
+            os.replace(part_path, target)
+            return target
+        except BaseException:
+            _cleanup_part_file(part_path)
+            raise
 
 
 class WebAuthnResource:
@@ -586,8 +742,8 @@ class WebAuthnResource:
         self._t: SyncTransport = client._transport
         self._base = f"/sessions/{_q(session_id)}/webauthn"
 
-    def get(self) -> Record:
-        return self._t.call("GET", self._base, parse=Record)
+    def get(self) -> WebAuthnStatus:
+        return self._t.call("GET", self._base, parse=WebAuthnStatus)
 
     def configure(
         self,
@@ -595,7 +751,7 @@ class WebAuthnResource:
         *,
         provider: Optional[str] = None,
         **options: Any,
-    ) -> Record:
+    ) -> WebAuthnStatus:
         body: Dict[str, Any] = {}
         if enabled is not None:
             body["enabled"] = enabled
@@ -603,12 +759,12 @@ class WebAuthnResource:
             body["provider"] = provider
         if options:
             body["options"] = camelize(options, max_depth=2)
-        return self._t.call("PUT", self._base, json=body, parse=Record)
+        return self._t.call("PUT", self._base, json=body, parse=WebAuthnStatus)
 
-    def enable(self, *, provider: Optional[str] = None, **options: Any) -> Record:
+    def enable(self, *, provider: Optional[str] = None, **options: Any) -> WebAuthnStatus:
         return self.configure(True, provider=provider, **options)
 
-    def disable(self) -> Record:
+    def disable(self) -> WebAuthnStatus:
         return self.configure(False)
 
 
@@ -639,7 +795,8 @@ class PasskeysResource:
             return self._t.call(
                 "POST", self._base, json=camelize(_plain(credential), max_depth=2), parse=lambda d: Passkey(d["passkey"])
             )
-        items = [camelize(_plain(c), max_depth=2) for c in credential]
+        seq = cast(Iterable[Union[Dict[str, Any], Record]], credential)
+        items = [camelize(_plain(c), max_depth=2) for c in seq]
         return self._t.call(
             "POST", self._base, json={"passkeys": items}, parse=lambda d: [Passkey(p) for p in d.get("passkeys", [])]
         )
@@ -688,22 +845,38 @@ class PasskeysResource:
         rp_id: Optional[str] = None,
         after: Optional[int] = None,
         timeout: float = 60,
-    ) -> Record:
+    ) -> PasskeyWaitResult:
         if after is None:
             after = self.cursor()
         deadline = time.monotonic() + timeout
         while True:
+            remaining = deadline - time.monotonic()
             chunk = _wait_chunk(deadline)
             params = _wait_params(kind, rp_id, after, chunk)
-            r = self._t.call("GET", f"{self._base}/wait", params=params, timeout=chunk + 15, parse=Record)
-            if not r.get("timedOut"):
+            http_timeout = _wait_http_timeout(chunk, remaining)
+            try:
+                r = self._t.call(
+                    "GET",
+                    f"{self._base}/wait",
+                    params=params,
+                    timeout=http_timeout,
+                    retry=False,
+                    parse=PasskeyWaitResult,
+                )
+            except (NyaTimeoutError, ServiceUnavailableError, NyaTransportError):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise NyaTimeoutError(f"no passkey event within {timeout}s", code="TIMEOUT") from None
+                time.sleep(min(0.5, rem))
+                continue
+            if not r.timed_out:
                 return r
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"no passkey event within {timeout}s")
+                raise NyaTimeoutError(f"no passkey event within {timeout}s", code="TIMEOUT")
 
 
 class PasskeyExpectation:
-    """Returned by :meth:`PasskeysResource.expect`; ``value`` is the ``{event, passkey}`` record."""
+    """Returned by :meth:`PasskeysResource.expect`; ``value`` is a :class:`PasskeyWaitResult`."""
 
     def __init__(self, resource: PasskeysResource, kind: Optional[str], rp_id: Optional[str], timeout: float) -> None:
         self._resource = resource
@@ -711,10 +884,10 @@ class PasskeyExpectation:
         self._rp_id = rp_id
         self._timeout = timeout
         self._after = 0
-        self._value: Optional[Record] = None
+        self._value: Optional[PasskeyWaitResult] = None
 
     @property
-    def value(self) -> Record:
+    def value(self) -> PasskeyWaitResult:
         if self._value is None:
             raise RuntimeError("the passkey event is available after the with block")
         return self._value
@@ -723,12 +896,11 @@ class PasskeyExpectation:
         self._after = self._resource.cursor()
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is None:
             self._value = self._resource.wait(
                 self._kind, rp_id=self._rp_id, after=self._after, timeout=self._timeout
             )
-        return False
 
 
 # =========================================================================
@@ -753,8 +925,53 @@ class AsyncSession(_SessionBase):
         self._absorb_data(fresh)
         return self
 
-    async def update(self, **fields: Any) -> "AsyncSession":
-        fresh = await self._client.sessions.update(self.id, **fields)
+    async def update(
+        self,
+        *,
+        name: Union[str, _UnsetType] = _UNSET,
+        description: Union[str, _UnsetType] = _UNSET,
+        notepad: Union[str, _UnsetType] = _UNSET,
+        group_id: Union[str, None, _UnsetType] = _UNSET,
+        proxy_id: Union[str, None, _UnsetType] = _UNSET,
+        custom_proxy: Union[str, Dict[str, Any], None, _UnsetType] = _UNSET,
+        timezone: Union[str, _UnsetType] = _UNSET,
+        chrome_language: Union[str, _UnsetType] = _UNSET,
+        gpu_profile: Union[str, _UnsetType] = _UNSET,
+        webrtc_mode: Union[str, _UnsetType] = _UNSET,
+        geo: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        os: Union[str, _UnsetType] = _UNSET,
+        windows_release: Union[str, _UnsetType] = _UNSET,
+        hardware_concurrency: Union[int, _UnsetType] = _UNSET,
+        device_memory: Union[int, _UnsetType] = _UNSET,
+        fingerprint: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        home_url: Union[str, _UnsetType] = _UNSET,
+        idle_timeout_minutes: Union[int, _UnsetType] = _UNSET,
+        webauthn: Union[Dict[str, Any], _UnsetType] = _UNSET,
+        **extra: Any,
+    ) -> "AsyncSession":
+        fresh = await self._client.sessions.update(
+            self.id,
+            name=name,
+            description=description,
+            notepad=notepad,
+            group_id=group_id,
+            proxy_id=proxy_id,
+            custom_proxy=custom_proxy,
+            timezone=timezone,
+            chrome_language=chrome_language,
+            gpu_profile=gpu_profile,
+            webrtc_mode=webrtc_mode,
+            geo=geo,
+            os=os,
+            windows_release=windows_release,
+            hardware_concurrency=hardware_concurrency,
+            device_memory=device_memory,
+            fingerprint=fingerprint,
+            home_url=home_url,
+            idle_timeout_minutes=idle_timeout_minutes,
+            webauthn=webauthn,
+            **extra,
+        )
         self._absorb_data(fresh)
         return self
 
@@ -780,7 +997,7 @@ class AsyncSession(_SessionBase):
         self._absorb_data(fresh)
         return self
 
-    async def test_proxy(self, *, timeout_ms: Optional[int] = None, target_url: Optional[str] = None) -> Record:
+    async def test_proxy(self, *, timeout_ms: Optional[int] = None, target_url: Optional[str] = None) -> ProxyTestResult:
         return await self._client.sessions.test_proxy(self.id, timeout_ms=timeout_ms, target_url=target_url)
 
     async def regenerate_fingerprint(self) -> "AsyncSession":
@@ -820,13 +1037,35 @@ class AsyncSession(_SessionBase):
         quality: Optional[int] = None,
         full_page: bool = False,
         window: Optional[str] = None,
+        fallback_x11: bool = False,
         save_to: Union[str, os.PathLike, None] = None,
     ) -> bytes:
-        data, _headers = await self._t.call_bytes(
-            "POST",
-            self._path("/screenshot"),
-            json=_screenshot_body(target_id, source, format, quality, full_page, window),
-        )
+        want_fallback = (fallback_x11 and source == "cdp") or source == "auto"
+        req_source = "auto" if want_fallback else source
+        try:
+            data, _headers = await self._t.call_bytes(
+                "POST",
+                self._path("/screenshot"),
+                json=_screenshot_body(target_id, req_source, format, quality, full_page, window),
+            )
+        except BadRequestError:
+            if not want_fallback:
+                raise
+            try:
+                data, _headers = await self._t.call_bytes(
+                    "POST",
+                    self._path("/screenshot"),
+                    json=_screenshot_body(target_id, "cdp", format, quality, full_page, window),
+                )
+            except (ServiceUnavailableError, NotFoundError) as cdp_err:
+                try:
+                    data, _headers = await self._t.call_bytes(
+                        "POST",
+                        self._path("/screenshot"),
+                        json=_screenshot_body(None, "x11", "png", None, False, window),
+                    )
+                except Exception:
+                    raise cdp_err from None
         if save_to is not None:
             dest = Path(save_to)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -865,11 +1104,17 @@ class AsyncSession(_SessionBase):
                     raise
             await asyncio.sleep(0.5)
 
-    async def connect(self, playwright: Any, *, timeout: float = 90.0) -> Any:
-        return await connect_context_async(self, playwright, timeout)
+    async def connect(self, playwright: Any, *, url: Optional[str] = None, timeout: float = 90.0) -> Any:
+        return await connect_context_async(self, playwright, timeout, url=url)
 
-    def browser(self, *, driver: str = "auto", timeout: float = 90.0) -> AsyncBrowserSession:
-        return AsyncBrowserSession(self, driver=driver, timeout=timeout)
+    def browser(
+        self,
+        *,
+        driver: str = "auto",
+        url: Optional[str] = None,
+        timeout: float = 90.0,
+    ) -> AsyncBrowserSession:
+        return AsyncBrowserSession(self, driver=driver, timeout=timeout, url=url)
 
     async def get_notepad(self) -> str:
         return await self._t.call("GET", self._path("/notepad"), parse=lambda d: str(d.get("notepad", "")))
@@ -896,15 +1141,18 @@ class AsyncSession(_SessionBase):
         )
 
     async def export(self, dest: Union[str, os.PathLike, None] = None) -> Path:
-        buf = io.BytesIO()
-        headers = await self._t.stream_to(self._path("/export"), None, buf.write)
-        default_name = _filename_from_headers(headers, f"{self.id}.nya-session.tar.gz")
-        target = Path(dest) if dest is not None else Path.cwd() / default_name
-        if target.exists() and target.is_dir():
-            target = target / default_name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(buf.getvalue())
-        return target
+        tmp_dir, is_dir_target, explicit_path = _prepare_export_dir(dest)
+        fh, part_path = _new_part_file(tmp_dir, ".nya-export-")
+        try:
+            with fh:
+                headers = await self._t.stream_to(self._path("/export"), None, fh.write)
+            target = _resolve_export_target(tmp_dir, is_dir_target, explicit_path, headers, self.id)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(part_path, target)
+            return target
+        except BaseException:
+            _cleanup_part_file(part_path)
+            raise
 
     async def type_text(self, text: str, *, window: Optional[str] = None) -> None:
         await self._t.call("POST", self._io_path(window, "/type"), json={"text": text}, parse=lambda _d: None)
@@ -992,13 +1240,16 @@ class AsyncFilesResource:
         return buf.getvalue()
 
     async def download(self, path: str, dest: Union[str, os.PathLike, None] = None) -> Path:
-        target = Path(dest) if dest is not None else Path.cwd()
-        if target.is_dir():
-            target = target / Path(path).name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "wb") as fh:
-            await self._t.stream_to(f"{self._base}/download", {"path": path}, fh.write)
-        return target
+        target = _resolve_download_target(path, dest)
+        fh, part_path = _new_part_file(target.parent, ".nya-download-")
+        try:
+            with fh:
+                await self._t.stream_to(f"{self._base}/download", {"path": path}, fh.write)
+            os.replace(part_path, target)
+            return target
+        except BaseException:
+            _cleanup_part_file(part_path)
+            raise
 
 
 class AsyncWebAuthnResource:
@@ -1006,8 +1257,8 @@ class AsyncWebAuthnResource:
         self._t: AsyncTransport = client._transport
         self._base = f"/sessions/{_q(session_id)}/webauthn"
 
-    async def get(self) -> Record:
-        return await self._t.call("GET", self._base, parse=Record)
+    async def get(self) -> WebAuthnStatus:
+        return await self._t.call("GET", self._base, parse=WebAuthnStatus)
 
     async def configure(
         self,
@@ -1015,7 +1266,7 @@ class AsyncWebAuthnResource:
         *,
         provider: Optional[str] = None,
         **options: Any,
-    ) -> Record:
+    ) -> WebAuthnStatus:
         body: Dict[str, Any] = {}
         if enabled is not None:
             body["enabled"] = enabled
@@ -1023,12 +1274,12 @@ class AsyncWebAuthnResource:
             body["provider"] = provider
         if options:
             body["options"] = camelize(options, max_depth=2)
-        return await self._t.call("PUT", self._base, json=body, parse=Record)
+        return await self._t.call("PUT", self._base, json=body, parse=WebAuthnStatus)
 
-    async def enable(self, *, provider: Optional[str] = None, **options: Any) -> Record:
+    async def enable(self, *, provider: Optional[str] = None, **options: Any) -> WebAuthnStatus:
         return await self.configure(True, provider=provider, **options)
 
-    async def disable(self) -> Record:
+    async def disable(self) -> WebAuthnStatus:
         return await self.configure(False)
 
 
@@ -1057,7 +1308,8 @@ class AsyncPasskeysResource:
             return await self._t.call(
                 "POST", self._base, json=camelize(_plain(credential), max_depth=2), parse=lambda d: Passkey(d["passkey"])
             )
-        items = [camelize(_plain(c), max_depth=2) for c in credential]
+        seq = cast(Iterable[Union[Dict[str, Any], Record]], credential)
+        items = [camelize(_plain(c), max_depth=2) for c in seq]
         return await self._t.call(
             "POST", self._base, json={"passkeys": items}, parse=lambda d: [Passkey(p) for p in d.get("passkeys", [])]
         )
@@ -1106,22 +1358,38 @@ class AsyncPasskeysResource:
         rp_id: Optional[str] = None,
         after: Optional[int] = None,
         timeout: float = 60,
-    ) -> Record:
+    ) -> PasskeyWaitResult:
         if after is None:
             after = await self.cursor()
         deadline = time.monotonic() + timeout
         while True:
+            remaining = deadline - time.monotonic()
             chunk = _wait_chunk(deadline)
             params = _wait_params(kind, rp_id, after, chunk)
-            r = await self._t.call("GET", f"{self._base}/wait", params=params, timeout=chunk + 15, parse=Record)
-            if not r.get("timedOut"):
+            http_timeout = _wait_http_timeout(chunk, remaining)
+            try:
+                r = await self._t.call(
+                    "GET",
+                    f"{self._base}/wait",
+                    params=params,
+                    timeout=http_timeout,
+                    retry=False,
+                    parse=PasskeyWaitResult,
+                )
+            except (NyaTimeoutError, ServiceUnavailableError, NyaTransportError):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise NyaTimeoutError(f"no passkey event within {timeout}s", code="TIMEOUT") from None
+                await asyncio.sleep(min(0.5, rem))
+                continue
+            if not r.timed_out:
                 return r
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"no passkey event within {timeout}s")
+                raise NyaTimeoutError(f"no passkey event within {timeout}s", code="TIMEOUT")
 
 
 class AsyncPasskeyExpectation:
-    """Returned by :meth:`AsyncPasskeysResource.expect`; ``value`` is the ``{event, passkey}`` record."""
+    """Returned by :meth:`AsyncPasskeysResource.expect`; ``value`` is a :class:`PasskeyWaitResult`."""
 
     def __init__(
         self, resource: AsyncPasskeysResource, kind: Optional[str], rp_id: Optional[str], timeout: float
@@ -1131,10 +1399,10 @@ class AsyncPasskeyExpectation:
         self._rp_id = rp_id
         self._timeout = timeout
         self._after = 0
-        self._value: Optional[Record] = None
+        self._value: Optional[PasskeyWaitResult] = None
 
     @property
-    def value(self) -> Record:
+    def value(self) -> PasskeyWaitResult:
         if self._value is None:
             raise RuntimeError("the passkey event is available after the async with block")
         return self._value
@@ -1143,9 +1411,8 @@ class AsyncPasskeyExpectation:
         self._after = await self._resource.cursor()
         return self
 
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if exc_type is None:
             self._value = await self._resource.wait(
                 self._kind, rp_id=self._rp_id, after=self._after, timeout=self._timeout
             )
-        return False

@@ -26,12 +26,18 @@ export NYA_BASE_URL=https://example.com/nya-browser   # 含 BASE_PATH
 export NYA_API_KEY=nya_xxxxxxxxxx_...
 ```
 
-也可以显式传入 `env_file` 与重试参数（幂等 `GET` 在网络瞬断 / 502 / 503 / 504 时默认自动退避重试 2 次）：
+也可以显式传入 `env_file`、代理和重试参数（幂等 `GET` 在网络瞬断 / 502 / 503 / 504 时默认自动退避重试 2 次）：
 
 ```python
 from nya import Nya
 
-nya = Nya(env_file="./api.env", timeout=60.0, max_retries=2)
+nya = Nya(
+    env_file="./api.env",
+    timeout=60.0,
+    max_retries=2,
+    proxy="socks5://127.0.0.1:6153",   # 可选；使用 SOCKS5 需安装 nya-browser[socks]
+    trust_env=False,                   # 可选；忽略系统 HTTP_PROXY/HTTPS_PROXY 直连内网
+)
 ```
 
 ## 快速开始
@@ -79,7 +85,14 @@ ps = s.proxy_summary
 print(ps.kind, ps.type, ps.host, ps.port, ps.last_test)
 ```
 
-所有核心模型（`Session`、`Proxy`、`ProxySummary`、`RuntimeInfo`、`Window`、`Tab`、`PageSummary`、`CdpClientInfo`、`Passkey`、`PasskeyEvent`）均提供显式类型属性，可选字段缺失返回 `None`；`Record.get("custom_proxy")` 也支持 `snake_case` 自动映射并递归包装嵌套字典和列表。
+所有核心模型（`Session`、`Proxy`、`ProxySummary`、`ProxyTestResult`、`ProxyTargetResult`、`WebAuthnStatus`、`PasskeyWaitResult`、`RuntimeInfo`、`Window`、`Tab`、`PageSummary`、`CdpClientInfo`、`Passkey`、`PasskeyEvent`）均提供显式类型属性，可选字段缺失返回 `None`；`Record.get("custom_proxy")` 也支持 `snake_case` 自动映射并递归包装嵌套字典和列表。
+
+嵌套分组路径辅助：
+
+```python
+folder = nya.groups.ensure_path("google/mi-3m")   # 逐层查找或创建
+print(nya.groups.path_of(folder.id))              # "google/mi-3m"
+```
 
 ### 创建会话的选项
 
@@ -128,8 +141,8 @@ asyncio.run(main())
 for tab in s.tabs():
     print(tab.target_id, tab.active, tab.url, tab.title)
 
-# 服务端截屏（支持 source="cdp" 默认，或 source="x11" 截桌面兜底）
-png = s.screenshot(save_to="./snap.png")
+# 服务端截屏（支持 source="cdp" 默认、source="x11" 或 source="auto"/fallback_x11=True 自动兜底）
+png = s.screenshot(save_to="./snap.png", fallback_x11=True)
 x11_png = s.screenshot(source="x11", save_to="./desktop.png")
 
 # 轻量页面摘要（URL、标题、可见文本、可见交互元素）
@@ -233,16 +246,17 @@ s.passkeys.events(after=0, kind="added,asserted", rp_id="aliyun.com", order="des
 
 ## 命令行工具（`nya-browser`）
 
-安装 SDK 后自带 `nya-browser` CLI，默认读取环境变量或 `~/.config/nya-browser/env`（也可用 `--env-file` 指定），所有命令均支持 `--json`：
+安装 SDK 后自带 `nya-browser` CLI，默认读取环境变量或 `~/.config/nya-browser/env`（全局参数 `--env-file`、`--proxy`、`--no-trust-env`、`--insecure`、`--timeout`、`--json` 可放在子命令之前或之后）：
 
 ```bash
-nya-browser sessions [--search Q] [--group ID] [--running|--stopped] [--json]
+nya-browser --version
+nya-browser [--env-file FILE] sessions [--search Q] [--group ID] [--running|--stopped] [--json]
 nya-browser start <id-or-name> [--url URL]
 nya-browser stop <id-or-name>
 nya-browser restart <id-or-name> [--url URL]
 
 nya-browser tabs <id-or-name>
-nya-browser screenshot <id-or-name> -o snap.png [--source cdp|x11] [--format png|jpeg|webp] [--full-page]
+nya-browser screenshot <id-or-name> -o snap.png [--source cdp|x11|auto] [--fallback-x11] [--format png|jpeg|webp] [--full-page]
 nya-browser summary <id-or-name> [--max-text 4000] [--max-elements 50]
 nya-browser logs <id-or-name> [--file chrome|x11vnc|openbox|xvfb] [--tail 200]
 nya-browser display <id-or-name> 1920 1080
@@ -252,7 +266,16 @@ nya-browser cdp-forward <id-or-name> --port 9222 --start
 nya-browser cdp-clients <id-or-name> [--kick ID | --kick-all]
 
 nya-browser proxy ls [--search Q]
+nya-browser proxy set <id-or-name> [<proxy_id> | --custom URI_OR_JSON | --direct]
 nya-browser proxy test <id-or-name> [--target-url https://example.com] [--timeout-ms 10000]
+
+nya-browser webauthn status <id-or-name>
+nya-browser webauthn enable <id-or-name> [--provider google|apple|windows|1password|yubikey]
+nya-browser webauthn disable <id-or-name>
+
+nya-browser files ls <id-or-name> [path]
+nya-browser files upload <id-or-name> <file>... [--dir .]
+nya-browser files download <id-or-name> <remote_path> [-o DEST]
 
 nya-browser notepad get <id-or-name> [--mask]
 nya-browser notepad set <id-or-name> "notes..."    # 或 --stdin

@@ -33,8 +33,8 @@ class NyaTransportError(NyaError):
     """Network or transport failure talking to the Nya Browser server."""
 
 
-class NyaTimeoutError(NyaTransportError):
-    """Request to the Nya Browser server timed out."""
+class NyaTimeoutError(NyaTransportError, TimeoutError):
+    """Request to the Nya Browser server or a wait operation timed out."""
 
 
 class BadRequestError(NyaError):

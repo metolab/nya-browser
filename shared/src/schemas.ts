@@ -321,7 +321,7 @@ export const proxyProbeSchema = proxyConnectionSchema
 
 export const screenshotSchema = z.object({
   targetId: z.string().trim().min(1).max(128).optional(),
-  source: z.enum(['cdp', 'x11']).optional().default('cdp'),
+  source: z.enum(['cdp', 'x11', 'auto']).optional().default('cdp'),
   format: z.enum(['png', 'jpeg', 'webp']).optional().default('png'),
   quality: z.number().int().min(1).max(100).optional(),
   fullPage: z.boolean().optional().default(false),
