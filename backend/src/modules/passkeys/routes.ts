@@ -140,8 +140,17 @@ passkeysRouter.get(
       const id = sessionId(req);
       const after = intParam(req.query.after, 0);
       const limit = Math.min(intParam(req.query.limit, 200), 1000);
-      const events = listPasskeyEvents(id, after, limit);
-      res.json({ events, cursor: events.length ? events[events.length - 1].seq : after });
+      const kinds = csv(req.query.kind, EVENT_KINDS, 'kind');
+      const rpId = typeof req.query.rpId === 'string' && req.query.rpId ? req.query.rpId : undefined;
+      const orderRaw = typeof req.query.order === 'string' ? req.query.order.toLowerCase() : 'asc';
+      if (orderRaw !== 'asc' && orderRaw !== 'desc') {
+        throw new HttpError(400, 'Invalid order: must be asc or desc');
+      }
+      const events = listPasskeyEvents(id, { after, limit, kinds, rpId, order: orderRaw });
+      const cursor = events.length
+        ? Math.max(...events.map((e) => e.seq))
+        : after;
+      res.json({ events, cursor });
     } catch (err) {
       handleHttpError(err, res);
     }

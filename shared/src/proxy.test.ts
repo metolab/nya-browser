@@ -227,4 +227,30 @@ describe('buildSingboxConfig', () => {
     ]);
     expect((cfg.outbounds as { detour?: string }[])[1].detour).toBeUndefined();
   });
+
+  it('blocks private CIDRs and local suffixes when blockPrivate is enabled', () => {
+    const cfg = buildSingboxConfig({
+      listenPort: 18002,
+      blockPrivate: true,
+      proxy: {
+        type: 'socks5',
+        host: '1.2.3.4',
+        port: 1080,
+        username: '',
+        password: '',
+        extra: emptyProxyExtra(),
+      },
+    });
+    const rules = (cfg.route as { rules: Record<string, unknown>[] }).rules;
+    expect(rules).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ domain: ['localhost'], action: 'reject' }),
+        expect.objectContaining({ domain_suffix: expect.arrayContaining(['.local', '.internal']), action: 'reject' }),
+        expect.objectContaining({
+          ip_cidr: expect.arrayContaining(['10.0.0.0/8', '192.168.0.0/16', '169.254.0.0/16']),
+          action: 'reject',
+        }),
+      ]),
+    );
+  });
 });

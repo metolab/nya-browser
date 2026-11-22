@@ -229,7 +229,7 @@ export async function startSingboxSidecar(opts: {
 export async function withEphemeralSidecar<T>(
   proxy: ProxyConfig,
   fn: (port: number) => Promise<T>,
-  opts: { blockLoopback?: boolean; via?: SingboxProxyInput[] } = {},
+  opts: { blockLoopback?: boolean; blockPrivate?: boolean; via?: SingboxProxyInput[] } = {},
 ): Promise<T> {
   const bin = resolveSingboxBin();
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nya-singbox-'));
@@ -265,6 +265,7 @@ export async function withEphemeralSidecar<T>(
       via: chain.via,
       logPath,
       blockLoopback: opts.blockLoopback !== false,
+      blockPrivate: opts.blockPrivate === true,
     }),
   );
   const child = spawnSingbox(bin, configPath, logPath);

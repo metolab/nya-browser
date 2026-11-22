@@ -283,6 +283,15 @@ export function restorePasskeys(sessionId: string, list: Passkey[]) {
   return restored;
 }
 
+function originFromUrl(url: string) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : '';
+  } catch {
+    return '';
+  }
+}
+
 function hydrateEvent(row: typeof passkeyEvents.$inferSelect): PasskeyEvent {
   return {
     seq: row.seq,
@@ -294,6 +303,7 @@ function hydrateEvent(row: typeof passkeyEvents.$inferSelect): PasskeyEvent {
     credentialId: row.credentialId,
     signCount: row.signCount,
     url: row.url,
+    origin: originFromUrl(row.url),
     actor: row.actor,
   };
 }
@@ -344,12 +354,33 @@ export function appendPasskeyEvent(input: {
   return event;
 }
 
-export function listPasskeyEvents(sessionId: string, after = 0, limit = 200) {
+export type PasskeyEventFilter = {
+  after?: number;
+  limit?: number;
+  kinds?: PasskeyEventKind[];
+  rpId?: string;
+  order?: 'asc' | 'desc';
+};
+
+export function listPasskeyEvents(
+  sessionId: string,
+  afterOrFilter: number | PasskeyEventFilter = 0,
+  limitArg = 200,
+) {
+  const filter: PasskeyEventFilter =
+    typeof afterOrFilter === 'number'
+      ? { after: afterOrFilter, limit: limitArg }
+      : afterOrFilter;
+  const after = filter.after ?? 0;
+  const limit = filter.limit ?? 200;
+  const where = [eq(passkeyEvents.sessionId, sessionId), gt(passkeyEvents.seq, after)];
+  if (filter.kinds?.length) where.push(inArray(passkeyEvents.kind, filter.kinds));
+  if (filter.rpId) where.push(eq(passkeyEvents.rpId, filter.rpId));
   return db
     .select()
     .from(passkeyEvents)
-    .where(and(eq(passkeyEvents.sessionId, sessionId), gt(passkeyEvents.seq, after)))
-    .orderBy(asc(passkeyEvents.seq))
+    .where(and(...where))
+    .orderBy(filter.order === 'desc' ? desc(passkeyEvents.seq) : asc(passkeyEvents.seq))
     .limit(limit)
     .all()
     .map(hydrateEvent);

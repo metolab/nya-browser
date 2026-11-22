@@ -15,6 +15,7 @@ from ._models import CdpEndpoint
 
 CLOSE_SESSION_STOPPED = 4001
 CLOSE_BROWSER_CLOSED = 4002
+CLOSE_KICKED = 4003
 
 Handler = Callable[[Dict[str, Any], Optional[str]], Union[None, Awaitable[None]]]
 
@@ -99,8 +100,14 @@ class CdpClient:
 
     def _fail_pending(self) -> None:
         code = self._ws.close_code
-        if code in (CLOSE_SESSION_STOPPED, CLOSE_BROWSER_CLOSED):
-            reason = "session_stopped" if code == CLOSE_SESSION_STOPPED else "browser_closed"
+        if code in (CLOSE_SESSION_STOPPED, CLOSE_BROWSER_CLOSED, CLOSE_KICKED):
+            reason = (
+                "session_stopped"
+                if code == CLOSE_SESSION_STOPPED
+                else "browser_closed"
+                if code == CLOSE_BROWSER_CLOSED
+                else "kicked"
+            )
             error: Exception = SessionStoppedError(f"CDP connection closed: {reason}", code=reason)
         else:
             error = CdpError("CDP connection closed")

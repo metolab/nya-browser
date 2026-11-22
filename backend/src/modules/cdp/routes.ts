@@ -2,6 +2,11 @@ import { Router, type Request } from 'express';
 import { asyncHandler } from '../../http/util.js';
 import { assertSessionAccess, handleHttpError } from '../../http/access.js';
 import {
+  kickAllCdpClients,
+  kickCdpClient,
+  listCdpClients,
+} from '../../runtime/sessionManager.js';
+import {
   browserVersion,
   getCdpJson,
   publicCdpUrls,
@@ -76,6 +81,49 @@ cdpRouter.get(
           webSocketDebuggerUrl: urls.pageWsUrl(t.id),
         })),
       );
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+cdpRouter.get(
+  '/clients',
+  asyncHandler((req, res) => {
+    try {
+      const id = sessionId(req);
+      const admin = req.user?.role === 'admin';
+      const clients = listCdpClients(id, admin ? undefined : { actorUsername: req.user?.username });
+      res.json({ clients });
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+cdpRouter.delete(
+  '/clients',
+  asyncHandler((req, res) => {
+    try {
+      const id = sessionId(req);
+      const admin = req.user?.role === 'admin';
+      const kicked = kickAllCdpClients(id, admin ? {} : { actorUsername: req.user?.username });
+      res.json({ ok: true, kicked });
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+cdpRouter.delete(
+  '/clients/:clientId',
+  asyncHandler((req, res) => {
+    try {
+      const id = sessionId(req);
+      const admin = req.user?.role === 'admin';
+      const ok = kickCdpClient(id, req.params.clientId, admin ? {} : { actorUsername: req.user?.username });
+      if (!ok) return res.status(404).json({ error: 'CDP client not found' });
+      res.json({ ok: true });
     } catch (err) {
       handleHttpError(err, res);
     }

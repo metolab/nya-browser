@@ -1,12 +1,27 @@
 import crypto from 'crypto';
 import type { WebSocket } from 'ws';
-import type { UserPublic } from '@nya/shared';
+import type { CdpClientInfo, UserPublic } from '@nya/shared';
 import { parseWh } from './proc.js';
 import { runtimes, SCREEN_INIT } from './state.js';
 
+export type CdpClientMeta = {
+  actorId?: string | null;
+  actorUsername: string;
+  apiKeyId: string | null;
+  ip: string;
+  target: string;
+};
+
+type CdpClientEntry = CdpClientMeta & {
+  id: string;
+  ws: WebSocket;
+  connectedAt: string;
+  lastActivityAt: number;
+};
+
 const vncCounts = new Map<string, number>();
 const vncClients = new Map<string, Set<WebSocket>>();
-export const cdpClients = new Map<string, Set<WebSocket>>();
+export const cdpClients = new Map<string, Map<string, CdpClientEntry>>();
 
 let connectionsChanged: (sessionId: string) => void = () => {};
 
@@ -30,19 +45,130 @@ export function cdpClientCount(sessionId: string) {
   return cdpClients.get(sessionId)?.size || 0;
 }
 
-export function registerCdpClient(sessionId: string, ws: WebSocket) {
-  let set = cdpClients.get(sessionId);
-  if (!set) {
-    set = new Set();
-    cdpClients.set(sessionId, set);
+function toPublicCdpClient(entry: CdpClientEntry): CdpClientInfo {
+  return {
+    id: entry.id,
+    actorUsername: entry.actorUsername,
+    apiKeyId: entry.apiKeyId,
+    ip: entry.ip,
+    target: entry.target,
+    connectedAt: entry.connectedAt,
+    lastActivityAt: new Date(entry.lastActivityAt).toISOString(),
+  };
+}
+
+export function listCdpClients(
+  sessionId: string,
+  filter?: { actorUsername?: string },
+): CdpClientInfo[] {
+  const map = cdpClients.get(sessionId);
+  if (!map) return [];
+  const items = [...map.values()];
+  const filtered = filter?.actorUsername
+    ? items.filter((e) => e.actorUsername === filter.actorUsername)
+    : items;
+  return filtered.map(toPublicCdpClient);
+}
+
+export function registerCdpClient(sessionId: string, ws: WebSocket, meta: CdpClientMeta) {
+  let map = cdpClients.get(sessionId);
+  if (!map) {
+    map = new Map();
+    cdpClients.set(sessionId, map);
   }
-  set.add(ws);
+  const id = crypto.randomBytes(6).toString('hex');
+  const now = Date.now();
+  const entry: CdpClientEntry = {
+    id,
+    ws,
+    actorId: meta.actorId ?? null,
+    actorUsername: meta.actorUsername,
+    apiKeyId: meta.apiKeyId ?? null,
+    ip: meta.ip,
+    target: meta.target,
+    connectedAt: new Date(now).toISOString(),
+    lastActivityAt: now,
+  };
+  map.set(id, entry);
   connectionsChanged(sessionId);
   ws.on('close', () => {
-    set!.delete(ws);
-    if (set!.size === 0 && cdpClients.get(sessionId) === set) cdpClients.delete(sessionId);
+    map!.delete(id);
+    if (map!.size === 0 && cdpClients.get(sessionId) === map) cdpClients.delete(sessionId);
     connectionsChanged(sessionId);
   });
+  return {
+    id,
+    touch: () => {
+      entry.lastActivityAt = Date.now();
+    },
+  };
+}
+
+export function kickCdpClient(
+  sessionId: string,
+  clientId: string,
+  opts: { actorUsername?: string; code?: number; reason?: string } = {},
+): boolean {
+  const map = cdpClients.get(sessionId);
+  const entry = map?.get(clientId);
+  if (!entry) return false;
+  if (opts.actorUsername && entry.actorUsername !== opts.actorUsername) return false;
+  try {
+    entry.ws.close(opts.code ?? 4003, opts.reason ?? 'kicked');
+  } catch {
+    try {
+      entry.ws.terminate();
+    } catch {
+      /* ignore */
+    }
+  }
+  return true;
+}
+
+export function kickAllCdpClients(
+  sessionId: string,
+  opts: { actorUsername?: string; code?: number; reason?: string } = {},
+): number {
+  const map = cdpClients.get(sessionId);
+  if (!map) return 0;
+  let kicked = 0;
+  for (const entry of [...map.values()]) {
+    if (opts.actorUsername && entry.actorUsername !== opts.actorUsername) continue;
+    try {
+      entry.ws.close(opts.code ?? 4003, opts.reason ?? 'kicked');
+    } catch {
+      try {
+        entry.ws.terminate();
+      } catch {
+        /* ignore */
+      }
+    }
+    kicked += 1;
+  }
+  return kicked;
+}
+
+/** Drop CDP connections that have sent no CDP messages for `idleTimeoutMs`. */
+export function pruneIdleCdpClients(idleTimeoutMs: number): number {
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return 0;
+  const now = Date.now();
+  let kicked = 0;
+  for (const [, map] of cdpClients) {
+    for (const entry of [...map.values()]) {
+      if (now - entry.lastActivityAt < idleTimeoutMs) continue;
+      try {
+        entry.ws.close(4003, 'cdp_idle_timeout');
+      } catch {
+        try {
+          entry.ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+      kicked += 1;
+    }
+  }
+  return kicked;
 }
 
 export function totalVncConnections(sessionId: string) {

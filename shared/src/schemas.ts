@@ -292,3 +292,44 @@ export const TYPE_TEXT_MAX = 8192;
 export const typeTextSchema = z.object({
   text: z.string().max(TYPE_TEXT_MAX),
 });
+
+const targetHttpUrlSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000)
+  .refine((value) => {
+    try {
+      const u = new URL(value);
+      return u.protocol === 'http:' || u.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }, 'targetUrl must be a valid http or https URL');
+
+export const proxyTestOptionsSchema = z.object({
+  timeoutMs: z.number().int().min(1000).max(30000).optional(),
+  targetUrl: targetHttpUrlSchema.optional(),
+});
+
+export const proxyProbeSchema = proxyConnectionSchema
+  .extend({
+    timeoutMs: z.number().int().min(1000).max(30000).optional(),
+    targetUrl: targetHttpUrlSchema.optional(),
+  })
+  .superRefine(refineProxySecrets);
+
+export const screenshotSchema = z.object({
+  targetId: z.string().trim().min(1).max(128).optional(),
+  source: z.enum(['cdp', 'x11']).optional().default('cdp'),
+  format: z.enum(['png', 'jpeg', 'webp']).optional().default('png'),
+  quality: z.number().int().min(1).max(100).optional(),
+  fullPage: z.boolean().optional().default(false),
+  window: z.string().trim().min(1).max(64).optional(),
+});
+
+export const pageSummarySchema = z.object({
+  targetId: z.string().trim().min(1).max(128).optional(),
+  maxText: z.number().int().min(0).max(32000).optional().default(4000),
+  maxElements: z.number().int().min(0).max(200).optional().default(50),
+});

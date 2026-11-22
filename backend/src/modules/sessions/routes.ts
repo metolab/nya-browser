@@ -3,10 +3,13 @@ import {
   AUDIT_ACTIONS,
   createSessionSchema,
   createWindowSchema,
+  pageSummarySchema,
   pickSessionFingerprint,
+  proxyTestOptionsSchema,
   putNotepadSchema,
   putSessionProxySchema,
   putTargetGrantsSchema,
+  screenshotSchema,
   startSessionSchema,
   updateSessionSchema,
   webauthnOptionsProblem,
@@ -17,7 +20,12 @@ import { checkSingboxProxy } from '../../runtime/singbox.js';
 import { asyncHandler, requireAdmin } from '../../http/util.js';
 import { HttpError, assertNotepadAccess, assertSessionAccess, handleHttpError } from '../../http/access.js';
 import { auditFromReq } from '../audit/service.js';
-import { testProxy } from '../proxies/tester.js';
+import { testProxy, testProxyWithOptions } from '../proxies/tester.js';
+import {
+  captureSessionScreenshot,
+  listSessionTabs,
+  summarizeSessionPage,
+} from '../../runtime/diagnostics.js';
 import {
   createSession,
   customProxyInputConfig,
@@ -62,10 +70,96 @@ import { listSessionPasswords } from '../../runtime/sessionPasswords.js';
 
 export const sessionsRouter = Router();
 
+function wantBool(value: unknown): boolean | undefined {
+  if (value === '1' || value === 'true') return true;
+  if (value === '0' || value === 'false') return false;
+  return undefined;
+}
+
 sessionsRouter.get(
   '/',
   asyncHandler((req, res) => {
-    res.json({ sessions: presentSessions(req) });
+    const name = typeof req.query.name === 'string' && req.query.name !== '' ? req.query.name : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : undefined;
+    const groupId = typeof req.query.groupId === 'string' ? req.query.groupId : undefined;
+    const running = wantBool(req.query.running);
+    const redact = wantBool(req.query.redact) === true;
+    res.json({
+      sessions: presentSessions(req, { name, search, groupId, running, redact }),
+    });
+  }),
+);
+
+sessionsRouter.get(
+  '/:id',
+  asyncHandler((req, res) => {
+    try {
+      const { session } = assertSessionAccess(req, req.params.id);
+      const redact = wantBool(req.query.redact) === true;
+      res.json({ session: presentSession(session, req.user, { redact }) });
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+sessionsRouter.get(
+  '/:id/tabs',
+  asyncHandler(async (req, res) => {
+    try {
+      assertSessionAccess(req, req.params.id);
+      const tabs = await listSessionTabs(req.params.id);
+      res.json({ tabs });
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+sessionsRouter.post(
+  '/:id/screenshot',
+  asyncHandler(async (req, res) => {
+    try {
+      assertSessionAccess(req, req.params.id);
+      const parsed = screenshotSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid' });
+      }
+      if (parsed.data.source === 'x11' && req.user?.role !== 'admin') {
+        const winId = parsed.data.window || 'main';
+        const win = getWindow(req.params.id, winId);
+        if (win && win.ownerUserId && win.ownerUserId !== req.user?.id) {
+          return res.status(403).json({ error: 'Forbidden' });
+        }
+        if (winId !== 'main' && !canAccessWindow(req.params.id, winId, req.user)) {
+          return res.status(403).json({ error: 'Forbidden' });
+        }
+      }
+      const { buffer, contentType, targetId } = await captureSessionScreenshot(req.params.id, parsed.data);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'no-store');
+      if (targetId) res.setHeader('X-Nya-Target-Id', targetId);
+      res.send(buffer);
+    } catch (err) {
+      handleHttpError(err, res);
+    }
+  }),
+);
+
+sessionsRouter.post(
+  '/:id/page-summary',
+  asyncHandler(async (req, res) => {
+    try {
+      assertSessionAccess(req, req.params.id);
+      const parsed = pageSummarySchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid' });
+      }
+      const summary = await summarizeSessionPage(req.params.id, parsed.data);
+      res.json({ summary });
+    } catch (err) {
+      handleHttpError(err, res);
+    }
   }),
 );
 
@@ -418,9 +512,17 @@ sessionsRouter.post(
     const session = getSession(req.params.id);
     if (!session) return res.status(404).json({ error: 'Not found' });
     if (session.proxy.type === 'none') return res.status(400).json({ error: 'Session has no proxy' });
+    const parsed = proxyTestOptionsSchema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid' });
     const saved = session.customProxy ? null : getProxy(session.proxyId);
     const previous = session.customProxy ? session.customProxy.lastTest : saved?.lastTest || null;
-    const result = await testProxy(session.proxy);
+    let tested;
+    try {
+      tested = await testProxyWithOptions(session.proxy, parsed.data);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+    const { result, target } = tested;
     if (session.customProxy) setCustomProxyTest(session.id, result);
     else if (saved) updateProxyRecord(saved.id, { lastTestAt: new Date().toISOString(), lastTest: result });
     if (proxyTestPublicIpChanged(previous, result)) {
@@ -431,9 +533,19 @@ sessionsRouter.post(
       resourceType: 'session',
       resourceId: session.id,
       success: result.ok,
-      detail: { latencyMs: result.latencyMs, exitIp: result.exitIp, loc: result.loc, error: result.error },
+      detail: {
+        latencyMs: result.latencyMs,
+        exitIp: result.exitIp,
+        loc: result.loc,
+        error: result.error,
+        ...(target ? { targetUrl: target.url, targetStatus: target.status, targetOk: target.ok } : {}),
+      },
     });
-    res.json({ result, session: presentSession(getSession(session.id)!, req.user) });
+    res.json({
+      result,
+      ...(target ? { target } : {}),
+      session: presentSession(getSession(session.id)!, req.user),
+    });
   }),
 );
 

@@ -24,7 +24,17 @@ class NyaError(Exception):
         parts = [self.message]
         if self.status is not None:
             parts.append(f"(HTTP {self.status}{', ' + self.code if self.code else ''})")
+        elif self.code:
+            parts.append(f"({self.code})")
         return " ".join(parts)
+
+
+class NyaTransportError(NyaError):
+    """Network or transport failure talking to the Nya Browser server."""
+
+
+class NyaTimeoutError(NyaTransportError):
+    """Request to the Nya Browser server timed out."""
 
 
 class BadRequestError(NyaError):
@@ -55,12 +65,16 @@ class RateLimitError(NyaError):
     pass
 
 
+class CdpClientLimitError(RateLimitError):
+    """The session has reached its maximum number of concurrent CDP connections."""
+
+
 class ServiceUnavailableError(NyaError):
     pass
 
 
 class SessionStoppedError(NyaError):
-    """The CDP connection was closed because the session stopped or the browser restarted."""
+    """The CDP connection was closed because the session stopped, restarted, or was kicked."""
 
 
 _BY_STATUS = {
@@ -79,7 +93,9 @@ def error_from_response(status: int, body: Dict[str, Any]) -> NyaError:
     message = str(body.get("error") or f"HTTP {status}")
     code = body.get("code")
     if code == "SESSION_NOT_RUNNING":
-        cls = SessionNotRunningError
+        cls: type[NyaError] = SessionNotRunningError
+    elif code == "CDP_CLIENT_LIMIT":
+        cls = CdpClientLimitError
     else:
         cls = _BY_STATUS.get(status, NyaError)
     return cls(message, status=status, code=code, body=body)

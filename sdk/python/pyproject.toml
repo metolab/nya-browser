@@ -18,7 +18,7 @@ playwright = ["playwright>=1.40"]
 patchright = ["patchright>=1.40"]
 
 [project.scripts]
-nya = "nya.cli:main"
+nya-browser = "nya.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/metolab/nya-browser"

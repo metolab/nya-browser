@@ -26,6 +26,28 @@ export interface ProxyConfig {
   viaProxyId?: string | null;
 }
 
+export interface ProxyTargetTestResult {
+  url: string;
+  ok: boolean;
+  status: number | null;
+  latencyMs: number | null;
+  finalUrl: string | null;
+  error: string | null;
+}
+
+export interface ProxySummary {
+  kind: 'none' | 'saved' | 'custom';
+  id: string | null;
+  name: string | null;
+  type: ProxyTypeOrNone;
+  host: string;
+  port: number | null;
+  username: string;
+  viaProxyId: string | null;
+  lastTestAt: string | null;
+  lastTest: ProxyTestResult | null;
+}
+
 export interface ProxyTestResult {
   ok: boolean;
   latencyMs: number | null;
@@ -148,6 +170,8 @@ export interface Session {
   customProxy: SessionProxy | null;
   /** The proxy the session runs with: the saved one, the custom one, or `none`. */
   proxy: ProxyConfig;
+  /** Credential-free summary of the session's active proxy configuration. */
+  proxySummary?: ProxySummary;
   fingerprint?: FingerprintConfig;
   /** An IANA name. */
   timezone: string;
@@ -238,8 +262,50 @@ export interface PasskeyEvent {
   signCount: number | null;
   /** Tab URL for browser events. */
   url: string;
+  /** Origin derived from the tab URL (http/https), or empty string. */
+  origin: string;
   /** `browser` for events raised by a page, otherwise the username. */
   actor: string;
+}
+
+export interface CdpClientInfo {
+  id: string;
+  actorUsername: string;
+  apiKeyId: string | null;
+  ip: string;
+  target: string;
+  connectedAt: string;
+  lastActivityAt: string;
+}
+
+export interface SessionTab {
+  targetId: string;
+  type: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+export interface PageSummaryElement {
+  tag: string;
+  role: string;
+  type: string;
+  text: string;
+  name: string;
+  placeholder: string;
+  href: string;
+  disabled: boolean;
+}
+
+export interface PageSummary {
+  targetId: string;
+  url: string;
+  title: string;
+  readyState: string;
+  viewport: { width: number; height: number };
+  text: string;
+  textTruncated: boolean;
+  elements: PageSummaryElement[];
 }
 
 export interface FileEntry {

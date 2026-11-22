@@ -1,5 +1,11 @@
 import { Router } from 'express';
-import { AUDIT_ACTIONS, createProxySchema, proxyConfigSchema, updateProxySchema } from '@nya/shared';
+import {
+  AUDIT_ACTIONS,
+  createProxySchema,
+  proxyProbeSchema,
+  proxyTestOptionsSchema,
+  updateProxySchema,
+} from '@nya/shared';
 import { asyncHandler, requireAdmin } from '../../http/util.js';
 import { auditFromReq } from '../audit/service.js';
 import {
@@ -12,12 +18,16 @@ import {
   sessionProxyChainIds,
   updateProxyRecord,
 } from '../../store.js';
-import { testProxy } from './tester.js';
+import { testProxyWithOptions } from './tester.js';
 import { applyProxy, listRunningIds, restartSessionsForProxyExitIp } from '../../runtime/sessionManager.js';
 import { proxyTestPublicIpChanged } from '../../runtime/proxyLastTest.js';
 
 export const proxiesRouter = Router();
 proxiesRouter.use(requireAdmin);
+
+function wantRedact(value: unknown) {
+  return value === '1' || value === 'true';
+}
 
 function present(p: ReturnType<typeof getProxy>, withSecret = true) {
   if (!p) return null;
@@ -29,8 +39,29 @@ function present(p: ReturnType<typeof getProxy>, withSecret = true) {
 
 proxiesRouter.get(
   '/',
-  asyncHandler((_req, res) => {
-    res.json({ proxies: listProxies().map((p) => present(p)) });
+  asyncHandler((req, res) => {
+    const withSecret = !wantRedact(req.query.redact);
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    let list = listProxies();
+    if (search) {
+      list = list.filter(
+        (p) =>
+          p.name.toLowerCase().includes(search) ||
+          p.host.toLowerCase().includes(search) ||
+          p.type.toLowerCase().includes(search),
+      );
+    }
+    res.json({ proxies: list.map((p) => present(p, withSecret)) });
+  }),
+);
+
+proxiesRouter.get(
+  '/:id',
+  asyncHandler((req, res) => {
+    const proxy = getProxy(req.params.id);
+    if (!proxy) return res.status(404).json({ error: 'Not found' });
+    const withSecret = !wantRedact(req.query.redact);
+    res.json({ proxy: present(proxy, withSecret) });
   }),
 );
 
@@ -104,15 +135,21 @@ proxiesRouter.delete(
 proxiesRouter.post(
   '/probe',
   asyncHandler(async (req, res) => {
-    const parsed = proxyConfigSchema.safeParse(req.body);
+    const parsed = proxyProbeSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid' });
+    const { timeoutMs, targetUrl, ...proxyFields } = parsed.data;
     let config;
     try {
-      config = normalizeProxyConfig(parsed.data);
+      config = normalizeProxyConfig(proxyFields);
     } catch (err) {
       return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
-    res.json({ result: await testProxy(config) });
+    try {
+      const { result, target } = await testProxyWithOptions(config, { timeoutMs, targetUrl });
+      res.json(target ? { result, target } : { result });
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   }),
 );
 
@@ -121,7 +158,15 @@ proxiesRouter.post(
   asyncHandler(async (req, res) => {
     const proxy = getProxy(req.params.id);
     if (!proxy) return res.status(404).json({ error: 'Not found' });
-    const result = await testProxy(proxy);
+    const parsed = proxyTestOptionsSchema.safeParse(req.body || {});
+    if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid' });
+    let tested;
+    try {
+      tested = await testProxyWithOptions(proxy, parsed.data);
+    } catch (err) {
+      return res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+    const { result, target } = tested;
     const previousTest = proxy.lastTest;
     updateProxyRecord(proxy.id, {
       lastTestAt: new Date().toISOString(),
@@ -142,8 +187,9 @@ proxiesRouter.post(
         colo: result.colo,
         region: result.region,
         error: result.error,
+        ...(target ? { targetUrl: target.url, targetStatus: target.status, targetOk: target.ok } : {}),
       },
     });
-    res.json({ result });
+    res.json(target ? { result, target } : { result });
   }),
 );

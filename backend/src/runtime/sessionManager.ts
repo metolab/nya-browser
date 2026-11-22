@@ -18,7 +18,7 @@ import {
   startChromeLifecycle,
   stopChromeLifecycle,
 } from './chromeLifecycle.js';
-import { applyWebAuthnConfig, webauthnWantsPause } from './webauthn.js';
+import { applyWebAuthnConfig } from './webauthn.js';
 import { snapshotSessionPasswords } from './sessionPasswords.js';
 import { checkSingboxProxy, startSingboxSidecar, stopSingboxSidecar } from './singbox.js';
 import {
@@ -85,17 +85,22 @@ import type { DisplayHolder, Geom, SessionRuntime, SubDesktop } from './session/
 import {
   cdpClientCount,
   getWindow,
+  kickAllCdpClients,
+  kickCdpClient,
   kickVncConnections,
+  listCdpClients,
   listWindows,
   newOccupancy,
   onConnectionsChanged,
   ownedWindows,
+  pruneIdleCdpClients,
   releaseMainWindow,
   totalVncConnections,
   withOccupancy,
 } from './session/windows.js';
 
 const WINDOW_ENSURE_COOLDOWN_MS = 8000;
+const CDP_IDLE_TIMEOUT_MS = Math.max(0, Number(process.env.NYA_CDP_IDLE_TIMEOUT_MINUTES || 0)) * 60_000;
 
 function localProxyPort(runtime: SessionRuntime) {
   return LOCAL_PROXY_BASE + runtime.slot;
@@ -363,7 +368,7 @@ async function watchChrome(runtime: SessionRuntime) {
       if (runtime.chrome) scheduleChromeRecover(runtime, 'watchdog');
       return;
     }
-    if ((totalVncConnections(runtime.id) > 0 || webauthnWantsPause(runtime.id)) && !hasChromeLifecycle(runtime.id)) {
+    if (runtime.cdpPort && !hasChromeLifecycle(runtime.id)) {
       void startChromeLifecycle(runtime.id, runtime.cdpPort).catch(() => {});
     }
     await ensureAllChromeWindows(runtime);
@@ -403,6 +408,7 @@ let watchTimer: ReturnType<typeof setInterval> | null = null;
 function startChromeWatchdog() {
   if (watchTimer) return;
   watchTimer = setInterval(() => {
+    if (CDP_IDLE_TIMEOUT_MS > 0) pruneIdleCdpClients(CDP_IDLE_TIMEOUT_MS);
     for (const runtime of runtimes.values()) {
       watchLocalProxy(runtime);
       void watchChrome(runtime);
@@ -583,9 +589,9 @@ export async function applyWebAuthn(sessionId: string) {
   if (!runtime?.chrome) return;
   if (!hasChromeLifecycle(sessionId)) {
     await startChromeLifecycle(sessionId, runtime.cdpPort);
-    return;
+  } else {
+    await refreshChromeLifecycleAutoAttach(sessionId);
   }
-  refreshChromeLifecycleAutoAttach(sessionId);
   await applyWebAuthnConfig(sessionId);
 }
 
@@ -944,6 +950,9 @@ export {
   claimMainWindow,
   getWindow,
   getWindowOccupancy,
+  kickAllCdpClients,
+  kickCdpClient,
+  listCdpClients,
   listWindows,
   ownedWindows,
   registerCdpClient,

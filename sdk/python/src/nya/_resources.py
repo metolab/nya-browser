@@ -1,15 +1,19 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 
-from ._errors import NotFoundError
-from ._models import CdpEndpoint, Group, Proxy, Record
-from ._session import Session
-from ._transport import camelize
+from ._errors import ConflictError, NotFoundError
+from ._models import CdpEndpoint, Group, Proxy, Record, RuntimeInfo
+from ._session import AsyncSession, Session
+from ._transport import AsyncTransport, SyncTransport, camelize
 
 if TYPE_CHECKING:
-    from ._client import _ClientBase
+    from ._client import AsyncNya, Nya
+
+ArchiveInput = Union[str, os.PathLike, Tuple[str, bytes]]
 
 
 def _q(value: str) -> str:
@@ -20,63 +24,128 @@ def _none(_data: Any) -> None:
     return None
 
 
+def _session_list_params(
+    *,
+    name: Optional[str] = None,
+    search: Optional[str] = None,
+    group_id: Optional[str] = None,
+    running: Optional[bool] = None,
+    redact: bool = False,
+) -> Dict[str, Any]:
+    params: Dict[str, Any] = {}
+    if name is not None:
+        params["name"] = name
+    if search:
+        params["search"] = search
+    if group_id is not None:
+        params["groupId"] = group_id
+    if running is not None:
+        params["running"] = "true" if running else "false"
+    if redact:
+        params["redact"] = "1"
+    return params
+
+
+def _proxy_test_body(timeout_ms: Optional[int], target_url: Optional[str]) -> Dict[str, Any]:
+    body: Dict[str, Any] = {}
+    if timeout_ms is not None:
+        body["timeoutMs"] = int(timeout_ms)
+    if target_url:
+        body["targetUrl"] = target_url
+    return body
+
+
+def _parse_proxy_test(data: Dict[str, Any]) -> Record:
+    result = dict(data.get("result") or {})
+    if "target" in data and data["target"] is not None:
+        result["target"] = data["target"]
+    return Record(result)
+
+
+def _archive_file(archive: ArchiveInput) -> Tuple[str, bytes]:
+    if isinstance(archive, tuple):
+        return archive
+    p = Path(archive)
+    return p.name, p.read_bytes()
+
+
+# =========================================================================
+# Synchronous Resources
+# =========================================================================
+
+
 class SessionsResource:
     """Create, edit, start and stop sessions. Creating/editing/stopping requires an admin key."""
 
-    def __init__(self, client: "_ClientBase") -> None:
+    def __init__(self, client: "Nya") -> None:
         self._c = client
-        self._t = client._transport
+        self._t: SyncTransport = client._transport
 
     def _session(self, data: Dict[str, Any]) -> Session:
         return Session(self._c, data)
 
-    def list(self) -> List[Session]:
-        return self._t.call("GET", "/sessions", parse=lambda d: [self._session(s) for s in d.get("sessions", [])])
+    def list(
+        self,
+        *,
+        name: Optional[str] = None,
+        search: Optional[str] = None,
+        group_id: Optional[str] = None,
+        running: Optional[bool] = None,
+        redact: bool = False,
+    ) -> List[Session]:
+        params = _session_list_params(
+            name=name, search=search, group_id=group_id, running=running, redact=redact
+        )
+        return self._t.call(
+            "GET",
+            "/sessions",
+            params=params or None,
+            parse=lambda d: [self._session(s) for s in d.get("sessions", [])],
+        )
 
-    def get(self, session_id: str) -> Session:
-        def pick(d: Dict[str, Any]) -> Session:
-            for s in d.get("sessions", []):
-                if s.get("id") == session_id:
-                    return self._session(s)
-            raise NotFoundError("Session not found", status=404)
+    def get(self, session_id: str, *, redact: bool = False) -> Session:
+        params = {"redact": "1"} if redact else None
+        return self._t.call(
+            "GET",
+            f"/sessions/{_q(session_id)}",
+            params=params,
+            parse=lambda d: self._session(d["session"]),
+        )
 
-        return self._t.call("GET", "/sessions", parse=pick)
-
-    def find(self, name: str) -> Optional[Session]:
+    def find(self, name: str, *, redact: bool = False) -> Optional[Session]:
         """First session whose name matches exactly, or None."""
+        matches = self.list(name=name, redact=redact)
+        return matches[0] if matches else None
 
-        def pick(d: Dict[str, Any]) -> Optional[Session]:
-            for s in d.get("sessions", []):
-                if s.get("name") == name:
-                    return self._session(s)
-            return None
-
-        return self._t.call("GET", "/sessions", parse=pick)
+    def resolve(self, ref: str, *, redact: bool = False) -> Session:
+        """Look up a session by id or exact name. Raises NotFoundError or ConflictError on ambiguity."""
+        try:
+            return self.get(ref, redact=redact)
+        except NotFoundError:
+            pass
+        matches = self.list(name=ref, redact=redact)
+        if not matches:
+            raise NotFoundError(f"No session with id or name {ref!r}", status=404)
+        if len(matches) > 1:
+            ids = ", ".join(s.id for s in matches)
+            raise ConflictError(f"Multiple sessions named {ref!r} ({ids}); specify an id", status=409)
+        return matches[0]
 
     def create(self, name: str, **fields: Any) -> Session:
-        """Create a session. Fields use snake_case, e.g. ``proxy_id`` or ``custom_proxy``
-        (see ``set_proxy``), ``timezone`` (IANA name, default ``Asia/Shanghai``),
-        ``chrome_language`` (e.g. ``en-US``, default ``zh-CN``), ``home_url``, ``idle_timeout_minutes``,
-        ``gpu_profile`` (``native`` for the real GPU, or an NVIDIA desktop card such as ``gtx-1650``,
-        ``rtx-3060``, ``rtx-4090``), ``webrtc_mode``, ``hardware_concurrency`` (2/4/6/8/10/12/16/20/24/32),
-        ``device_memory`` (2/4/8/16/32), ``geo``, ``group_id``, ``os`` (``linux``/``windows``),
-        ``windows_release`` (``win10``/``win11``), ``webauthn`` (``{"enabled": True}`` for server-held
-        passkeys, see ``Session.passkeys``).
-
-        Leave ``gpu_profile``, ``hardware_concurrency`` and ``device_memory`` out to have the server
-        pick them together as a common combo (weighted by GPU class and popularity); the ones you set
-        steer the pick, e.g. ``gpu_profile="rtx-4090"`` alone gets 16-32 threads and 32 GB."""
-        body = camelize({"name": name, **fields})
+        body = camelize({"name": name, **fields}, max_depth=3)
         return self._t.call("POST", "/sessions", json=body, parse=lambda d: self._session(d["session"]))
 
     def update(self, session_id: str, **fields: Any) -> Session:
         """Patch a session. A running browser restarts when launch settings change."""
         return self._t.call(
-            "PATCH", f"/sessions/{_q(session_id)}", json=camelize(fields), parse=lambda d: self._session(d["session"])
+            "PATCH",
+            f"/sessions/{_q(session_id)}",
+            json=camelize(fields, max_depth=3),
+            parse=lambda d: self._session(d["session"]),
         )
 
     def delete(self, session_id: str) -> None:
-        return self._t.call("DELETE", f"/sessions/{_q(session_id)}", parse=_none)
+        self._t.call("DELETE", f"/sessions/{_q(session_id)}", parse=_none)
 
     def start(self, session_id: str, *, url: Optional[str] = None) -> Session:
         body = {"url": url} if url else {}
@@ -85,23 +154,23 @@ class SessionsResource:
         )
 
     def stop(self, session_id: str) -> None:
-        return self._t.call("POST", f"/sessions/{_q(session_id)}/stop", parse=_none)
+        self._t.call("POST", f"/sessions/{_q(session_id)}/stop", parse=_none)
 
-    def restart(self, session_id: str, *, url: Optional[str] = None) -> Dict[str, Any]:
+    def restart(self, session_id: str, *, url: Optional[str] = None) -> RuntimeInfo:
         body = {"url": url} if url else {}
         return self._t.call(
-            "POST", f"/sessions/{_q(session_id)}/restart", json=body, parse=lambda d: d.get("runtime") or {}
+            "POST",
+            f"/sessions/{_q(session_id)}/restart",
+            json=body,
+            parse=lambda d: RuntimeInfo(d.get("runtime") or {}),
         )
 
     def set_proxy(
         self, session_id: str, proxy_id: Optional[str] = None, *, custom: Optional[Any] = None
     ) -> Session:
-        """Use a saved proxy (``proxy_id``), a proxy of this session only (``custom``: a share URI
-        such as ``"socks5://u:p@1.2.3.4:1080"``, or a dict of ``type``/``host``/``port``/``username``/
-        ``password``/``extra``/``via_proxy_id``), or neither for direct. A running browser switches in
-        place; it restarts only when the WebRTC public IP must follow a new exit. Timezone and language
-        do not follow the proxy; set them with ``update``."""
-        body: Dict[str, Any] = {"customProxy": camelize(custom)} if custom is not None else {"proxyId": proxy_id}
+        body: Dict[str, Any] = (
+            {"customProxy": camelize(custom, max_depth=3)} if custom is not None else {"proxyId": proxy_id}
+        )
         return self._t.call(
             "PUT",
             f"/sessions/{_q(session_id)}/proxy",
@@ -109,10 +178,20 @@ class SessionsResource:
             parse=lambda d: self._session(d["session"]),
         )
 
-    def test_proxy(self, session_id: str) -> Record:
-        """Probe the proxy the session runs with and keep the result (exit IP and location)."""
+    def test_proxy(
+        self,
+        session_id: str,
+        *,
+        timeout_ms: Optional[int] = None,
+        target_url: Optional[str] = None,
+    ) -> Record:
+        """Probe the proxy the session runs with and keep the exit result."""
+        body = _proxy_test_body(timeout_ms, target_url)
         return self._t.call(
-            "POST", f"/sessions/{_q(session_id)}/proxy/test", parse=lambda d: Record(d["result"])
+            "POST",
+            f"/sessions/{_q(session_id)}/proxy/test",
+            json=body or None,
+            parse=_parse_proxy_test,
         )
 
     def regenerate_fingerprint(self, session_id: str) -> Session:
@@ -129,55 +208,102 @@ class SessionsResource:
             parse=lambda d: CdpEndpoint.from_response(session_id, d, self._t.api_key),
         )
 
+    def import_(self, archive: ArchiveInput) -> Session:
+        """Import a session archive exported via :meth:`Session.export` (admin only)."""
+        name, content = _archive_file(archive)
+        return self._t.call(
+            "POST",
+            "/sessions/import",
+            files={"file": (name, content)},
+            parse=lambda d: self._session(d["session"]),
+        )
+
 
 class ProxiesResource:
     """Proxy records (admin only)."""
 
-    def __init__(self, client: "_ClientBase") -> None:
-        self._t = client._transport
+    def __init__(self, client: "Nya") -> None:
+        self._t: SyncTransport = client._transport
 
-    def list(self) -> List[Proxy]:
-        return self._t.call("GET", "/proxies", parse=lambda d: [Proxy(p) for p in d.get("proxies", [])])
+    def list(self, *, search: Optional[str] = None, redact: bool = False) -> List[Proxy]:
+        params: Dict[str, Any] = {}
+        if search:
+            params["search"] = search
+        if redact:
+            params["redact"] = "1"
+        return self._t.call(
+            "GET",
+            "/proxies",
+            params=params or None,
+            parse=lambda d: [Proxy(p) for p in d.get("proxies", [])],
+        )
 
-    def get(self, proxy_id: str) -> Proxy:
-        def pick(d: Dict[str, Any]) -> Proxy:
-            for p in d.get("proxies", []):
-                if p.get("id") == proxy_id:
-                    return Proxy(p)
-            raise NotFoundError("Proxy not found", status=404)
-
-        return self._t.call("GET", "/proxies", parse=pick)
+    def get(self, proxy_id: str, *, redact: bool = False) -> Proxy:
+        params = {"redact": "1"} if redact else None
+        return self._t.call(
+            "GET",
+            f"/proxies/{_q(proxy_id)}",
+            params=params,
+            parse=lambda d: Proxy(d["proxy"]),
+        )
 
     def create(self, *, name: str, type: str, host: str, port: int, **fields: Any) -> Proxy:
-        """``type`` is one of http, https, socks5, anytls, ss, vless. Extra fields:
-        ``username``, ``password``, ``extra`` (dict), ``via_proxy_id``."""
-        body = camelize({"name": name, "type": type, "host": host, "port": port, **fields})
+        body = camelize({"name": name, "type": type, "host": host, "port": port, **fields}, max_depth=3)
         return self._t.call("POST", "/proxies", json=body, parse=lambda d: Proxy(d["proxy"]))
 
     def update(self, proxy_id: str, **fields: Any) -> Proxy:
-        """Patch a proxy. Running sessions routed through it (as exit or front) switch in place."""
         return self._t.call(
-            "PATCH", f"/proxies/{_q(proxy_id)}", json=camelize(fields), parse=lambda d: Proxy(d["proxy"])
+            "PATCH",
+            f"/proxies/{_q(proxy_id)}",
+            json=camelize(fields, max_depth=3),
+            parse=lambda d: Proxy(d["proxy"]),
         )
 
     def delete(self, proxy_id: str) -> None:
-        return self._t.call("DELETE", f"/proxies/{_q(proxy_id)}", parse=_none)
+        self._t.call("DELETE", f"/proxies/{_q(proxy_id)}", parse=_none)
 
-    def test(self, proxy_id: str) -> Record:
-        """Probe the proxy: latency, exit IP and location."""
-        return self._t.call("POST", f"/proxies/{_q(proxy_id)}/test", parse=lambda d: Record(d["result"]))
+    def test(
+        self,
+        proxy_id: str,
+        *,
+        timeout_ms: Optional[int] = None,
+        target_url: Optional[str] = None,
+    ) -> Record:
+        """Probe a saved proxy: latency, exit IP, location, and optional target URL."""
+        body = _proxy_test_body(timeout_ms, target_url)
+        return self._t.call(
+            "POST",
+            f"/proxies/{_q(proxy_id)}/test",
+            json=body or None,
+            parse=_parse_proxy_test,
+        )
 
-    def probe(self, *, type: str, host: str, port: int, **fields: Any) -> Record:
-        """Probe a proxy without saving it. Takes the fields of ``create`` except ``name``."""
-        body = camelize({"type": type, "host": host, "port": port, **fields})
-        return self._t.call("POST", "/proxies/probe", json=body, parse=lambda d: Record(d["result"]))
+    def probe(
+        self,
+        *,
+        type: str,
+        host: str,
+        port: int,
+        timeout_ms: Optional[int] = None,
+        target_url: Optional[str] = None,
+        **fields: Any,
+    ) -> Record:
+        """Probe an unsaved proxy."""
+        payload = {"type": type, "host": host, "port": port, **fields}
+        if timeout_ms is not None:
+            payload["timeout_ms"] = int(timeout_ms)
+        if target_url:
+            payload["target_url"] = target_url
+        return self._t.call(
+            "POST", "/proxies/probe", json=camelize(payload, max_depth=3), parse=_parse_proxy_test
+        )
 
 
 class GroupsResource:
     """Session folders."""
 
-    def __init__(self, client: "_ClientBase") -> None:
-        self._t = client._transport
+    def __init__(self, client: "Nya") -> None:
+        self._t: SyncTransport = client._transport
 
     def list(self) -> List[Group]:
         return self._t.call("GET", "/groups", parse=lambda d: [Group(g) for g in d.get("groups", [])])
@@ -189,8 +315,250 @@ class GroupsResource:
 
     def update(self, group_id: str, **fields: Any) -> Group:
         return self._t.call(
-            "PATCH", f"/groups/{_q(group_id)}", json=camelize(fields), parse=lambda d: Group(d["group"])
+            "PATCH", f"/groups/{_q(group_id)}", json=camelize(fields, max_depth=2), parse=lambda d: Group(d["group"])
         )
 
     def delete(self, group_id: str) -> None:
-        return self._t.call("DELETE", f"/groups/{_q(group_id)}", parse=_none)
+        self._t.call("DELETE", f"/groups/{_q(group_id)}", parse=_none)
+
+
+# =========================================================================
+# Asynchronous Resources
+# =========================================================================
+
+
+class AsyncSessionsResource:
+    """Asynchronous session management resource."""
+
+    def __init__(self, client: "AsyncNya") -> None:
+        self._c = client
+        self._t: AsyncTransport = client._transport
+
+    def _session(self, data: Dict[str, Any]) -> AsyncSession:
+        return AsyncSession(self._c, data)
+
+    async def list(
+        self,
+        *,
+        name: Optional[str] = None,
+        search: Optional[str] = None,
+        group_id: Optional[str] = None,
+        running: Optional[bool] = None,
+        redact: bool = False,
+    ) -> List[AsyncSession]:
+        params = _session_list_params(
+            name=name, search=search, group_id=group_id, running=running, redact=redact
+        )
+        return await self._t.call(
+            "GET",
+            "/sessions",
+            params=params or None,
+            parse=lambda d: [self._session(s) for s in d.get("sessions", [])],
+        )
+
+    async def get(self, session_id: str, *, redact: bool = False) -> AsyncSession:
+        params = {"redact": "1"} if redact else None
+        return await self._t.call(
+            "GET",
+            f"/sessions/{_q(session_id)}",
+            params=params,
+            parse=lambda d: self._session(d["session"]),
+        )
+
+    async def find(self, name: str, *, redact: bool = False) -> Optional[AsyncSession]:
+        matches = await self.list(name=name, redact=redact)
+        return matches[0] if matches else None
+
+    async def resolve(self, ref: str, *, redact: bool = False) -> AsyncSession:
+        try:
+            return await self.get(ref, redact=redact)
+        except NotFoundError:
+            pass
+        matches = await self.list(name=ref, redact=redact)
+        if not matches:
+            raise NotFoundError(f"No session with id or name {ref!r}", status=404)
+        if len(matches) > 1:
+            ids = ", ".join(s.id for s in matches)
+            raise ConflictError(f"Multiple sessions named {ref!r} ({ids}); specify an id", status=409)
+        return matches[0]
+
+    async def create(self, name: str, **fields: Any) -> AsyncSession:
+        body = camelize({"name": name, **fields}, max_depth=3)
+        return await self._t.call("POST", "/sessions", json=body, parse=lambda d: self._session(d["session"]))
+
+    async def update(self, session_id: str, **fields: Any) -> AsyncSession:
+        return await self._t.call(
+            "PATCH",
+            f"/sessions/{_q(session_id)}",
+            json=camelize(fields, max_depth=3),
+            parse=lambda d: self._session(d["session"]),
+        )
+
+    async def delete(self, session_id: str) -> None:
+        await self._t.call("DELETE", f"/sessions/{_q(session_id)}", parse=_none)
+
+    async def start(self, session_id: str, *, url: Optional[str] = None) -> AsyncSession:
+        body = {"url": url} if url else {}
+        return await self._t.call(
+            "POST", f"/sessions/{_q(session_id)}/start", json=body, parse=lambda d: self._session(d["session"])
+        )
+
+    async def stop(self, session_id: str) -> None:
+        await self._t.call("POST", f"/sessions/{_q(session_id)}/stop", parse=_none)
+
+    async def restart(self, session_id: str, *, url: Optional[str] = None) -> RuntimeInfo:
+        body = {"url": url} if url else {}
+        return await self._t.call(
+            "POST",
+            f"/sessions/{_q(session_id)}/restart",
+            json=body,
+            parse=lambda d: RuntimeInfo(d.get("runtime") or {}),
+        )
+
+    async def set_proxy(
+        self, session_id: str, proxy_id: Optional[str] = None, *, custom: Optional[Any] = None
+    ) -> AsyncSession:
+        body: Dict[str, Any] = (
+            {"customProxy": camelize(custom, max_depth=3)} if custom is not None else {"proxyId": proxy_id}
+        )
+        return await self._t.call(
+            "PUT",
+            f"/sessions/{_q(session_id)}/proxy",
+            json=body,
+            parse=lambda d: self._session(d["session"]),
+        )
+
+    async def test_proxy(
+        self,
+        session_id: str,
+        *,
+        timeout_ms: Optional[int] = None,
+        target_url: Optional[str] = None,
+    ) -> Record:
+        body = _proxy_test_body(timeout_ms, target_url)
+        return await self._t.call(
+            "POST",
+            f"/sessions/{_q(session_id)}/proxy/test",
+            json=body or None,
+            parse=_parse_proxy_test,
+        )
+
+    async def regenerate_fingerprint(self, session_id: str) -> AsyncSession:
+        return await self._t.call(
+            "POST",
+            f"/sessions/{_q(session_id)}/fingerprint/regenerate",
+            parse=lambda d: self._session(d["session"]),
+        )
+
+    async def cdp(self, session_id: str) -> CdpEndpoint:
+        return await self._t.call(
+            "GET",
+            f"/sessions/{_q(session_id)}/cdp",
+            parse=lambda d: CdpEndpoint.from_response(session_id, d, self._t.api_key),
+        )
+
+    async def import_(self, archive: ArchiveInput) -> AsyncSession:
+        name, content = _archive_file(archive)
+        return await self._t.call(
+            "POST",
+            "/sessions/import",
+            files={"file": (name, content)},
+            parse=lambda d: self._session(d["session"]),
+        )
+
+
+class AsyncProxiesResource:
+    def __init__(self, client: "AsyncNya") -> None:
+        self._t: AsyncTransport = client._transport
+
+    async def list(self, *, search: Optional[str] = None, redact: bool = False) -> List[Proxy]:
+        params: Dict[str, Any] = {}
+        if search:
+            params["search"] = search
+        if redact:
+            params["redact"] = "1"
+        return await self._t.call(
+            "GET",
+            "/proxies",
+            params=params or None,
+            parse=lambda d: [Proxy(p) for p in d.get("proxies", [])],
+        )
+
+    async def get(self, proxy_id: str, *, redact: bool = False) -> Proxy:
+        params = {"redact": "1"} if redact else None
+        return await self._t.call(
+            "GET",
+            f"/proxies/{_q(proxy_id)}",
+            params=params,
+            parse=lambda d: Proxy(d["proxy"]),
+        )
+
+    async def create(self, *, name: str, type: str, host: str, port: int, **fields: Any) -> Proxy:
+        body = camelize({"name": name, "type": type, "host": host, "port": port, **fields}, max_depth=3)
+        return await self._t.call("POST", "/proxies", json=body, parse=lambda d: Proxy(d["proxy"]))
+
+    async def update(self, proxy_id: str, **fields: Any) -> Proxy:
+        return await self._t.call(
+            "PATCH",
+            f"/proxies/{_q(proxy_id)}",
+            json=camelize(fields, max_depth=3),
+            parse=lambda d: Proxy(d["proxy"]),
+        )
+
+    async def delete(self, proxy_id: str) -> None:
+        await self._t.call("DELETE", f"/proxies/{_q(proxy_id)}", parse=_none)
+
+    async def test(
+        self,
+        proxy_id: str,
+        *,
+        timeout_ms: Optional[int] = None,
+        target_url: Optional[str] = None,
+    ) -> Record:
+        body = _proxy_test_body(timeout_ms, target_url)
+        return await self._t.call(
+            "POST",
+            f"/proxies/{_q(proxy_id)}/test",
+            json=body or None,
+            parse=_parse_proxy_test,
+        )
+
+    async def probe(
+        self,
+        *,
+        type: str,
+        host: str,
+        port: int,
+        timeout_ms: Optional[int] = None,
+        target_url: Optional[str] = None,
+        **fields: Any,
+    ) -> Record:
+        payload = {"type": type, "host": host, "port": port, **fields}
+        if timeout_ms is not None:
+            payload["timeout_ms"] = int(timeout_ms)
+        if target_url:
+            payload["target_url"] = target_url
+        return await self._t.call(
+            "POST", "/proxies/probe", json=camelize(payload, max_depth=3), parse=_parse_proxy_test
+        )
+
+
+class AsyncGroupsResource:
+    def __init__(self, client: "AsyncNya") -> None:
+        self._t: AsyncTransport = client._transport
+
+    async def list(self) -> List[Group]:
+        return await self._t.call("GET", "/groups", parse=lambda d: [Group(g) for g in d.get("groups", [])])
+
+    async def create(self, name: str, *, parent_id: Optional[str] = None) -> Group:
+        return await self._t.call(
+            "POST", "/groups", json={"name": name, "parentId": parent_id}, parse=lambda d: Group(d["group"])
+        )
+
+    async def update(self, group_id: str, **fields: Any) -> Group:
+        return await self._t.call(
+            "PATCH", f"/groups/{_q(group_id)}", json=camelize(fields, max_depth=2), parse=lambda d: Group(d["group"])
+        )
+
+    async def delete(self, group_id: str) -> None:
+        await self._t.call("DELETE", f"/groups/{_q(group_id)}", parse=_none)

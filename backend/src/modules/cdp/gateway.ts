@@ -22,6 +22,7 @@ const PING_INTERVAL_MS = 20_000;
 export const CDP_CLOSE = {
   sessionStopped: 4001,
   browserClosed: 4002,
+  kicked: 4003,
 } as const;
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
@@ -31,6 +32,9 @@ type BridgeContext = {
   label: string;
   downloadPath: string;
   actor: string;
+  actorId: string;
+  apiKeyId: string | null;
+  ip: string;
 };
 
 type Filtered = { forward?: string; reply?: Record<string, unknown>; close?: boolean };
@@ -140,7 +144,13 @@ function bridge(client: WebSocket, upstream: WebSocket, ctx: BridgeContext) {
   let alive = true;
   let drainTimer: ReturnType<typeof setInterval> | null = null;
 
-  registerCdpClient(ctx.sessionId, client);
+  const reg = registerCdpClient(ctx.sessionId, client, {
+    actorId: ctx.actorId,
+    actorUsername: ctx.actor,
+    apiKeyId: ctx.apiKeyId,
+    ip: ctx.ip,
+    target: ctx.label,
+  });
 
   const pingTimer = setInterval(() => {
     if (!alive) {
@@ -207,6 +217,7 @@ function bridge(client: WebSocket, upstream: WebSocket, ctx: BridgeContext) {
 
   client.on('message', (data: RawData, isBinary: boolean) => {
     if (upstream.readyState !== WebSocket.OPEN) return;
+    reg.touch();
     if (isBinary) {
       upstream.send(data, { binary: true });
       return;
@@ -285,13 +296,14 @@ export async function handleCdpUpgrade(
   }
 
   const label = targetId ? `page/${targetId}` : 'browser';
+  const ip = clientIp(req);
   writeAudit({
     actorId: user.id,
     actorUsername: user.username,
     action: AUDIT_ACTIONS.cdpConnect,
     resourceType: 'session',
     resourceId: targetId ? `${sessionId}/${label}` : sessionId,
-    ip: clientIp(req),
+    ip,
     success: true,
     detail: apiKeyId ? { apiKeyId } : null,
   });
@@ -302,6 +314,9 @@ export async function handleCdpUpgrade(
       label,
       downloadPath: downloadsDir(sessionId),
       actor: user.username,
+      actorId: user.id,
+      apiKeyId: apiKeyId || null,
+      ip,
     });
   });
 }

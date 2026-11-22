@@ -1,16 +1,45 @@
 from __future__ import annotations
 
-from typing import Any, Optional
+import os
+from typing import Any, Optional, Union
 
 from ._models import Record
-from ._resources import GroupsResource, ProxiesResource, SessionsResource
-from ._transport import DEFAULT_TIMEOUT, AsyncTransport, SyncTransport, resolve_config
+from ._resources import (
+    AsyncGroupsResource,
+    AsyncProxiesResource,
+    AsyncSessionsResource,
+    GroupsResource,
+    ProxiesResource,
+    SessionsResource,
+)
+from ._transport import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_TIMEOUT,
+    AsyncTransport,
+    SyncTransport,
+    resolve_config,
+)
 
 
-class _ClientBase:
-    _transport: Any
+class Nya:
+    """Synchronous client.
 
-    def _init_resources(self) -> None:
+    ``base_url`` is the public URL including any ``BASE_PATH`` (e.g. ``https://host/nya-browser``).
+    Both arguments fall back to ``NYA_BASE_URL`` / ``NYA_API_KEY`` and then ``~/.config/nya-browser/env``.
+    """
+
+    def __init__(
+        self,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        *,
+        env_file: Union[str, os.PathLike, None] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        verify: Any = True,
+    ) -> None:
+        base, key = resolve_config(base_url, api_key, env_file=env_file)
+        self._transport = SyncTransport(base, key, timeout=timeout, verify=verify, max_retries=max_retries)
         self.sessions = SessionsResource(self)
         self.proxies = ProxiesResource(self)
         self.groups = GroupsResource(self)
@@ -23,26 +52,6 @@ class _ClientBase:
         """The user that owns the API key."""
         return self._transport.call("GET", "/me", parse=lambda d: Record(d["user"]))
 
-
-class Nya(_ClientBase):
-    """Synchronous client.
-
-    ``base_url`` is the public URL including any ``BASE_PATH`` (e.g. ``https://host/nya-browser``).
-    Both arguments fall back to ``NYA_BASE_URL`` / ``NYA_API_KEY``.
-    """
-
-    def __init__(
-        self,
-        base_url: Optional[str] = None,
-        api_key: Optional[str] = None,
-        *,
-        timeout: float = DEFAULT_TIMEOUT,
-        verify: Any = True,
-    ) -> None:
-        base, key = resolve_config(base_url, api_key)
-        self._transport = SyncTransport(base, key, timeout=timeout, verify=verify)
-        self._init_resources()
-
     def close(self) -> None:
         self._transport.close()
 
@@ -53,7 +62,7 @@ class Nya(_ClientBase):
         self.close()
 
 
-class AsyncNya(_ClientBase):
+class AsyncNya:
     """Asyncio client. Every network method returns an awaitable."""
 
     def __init__(
@@ -61,12 +70,24 @@ class AsyncNya(_ClientBase):
         base_url: Optional[str] = None,
         api_key: Optional[str] = None,
         *,
+        env_file: Union[str, os.PathLike, None] = None,
         timeout: float = DEFAULT_TIMEOUT,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         verify: Any = True,
     ) -> None:
-        base, key = resolve_config(base_url, api_key)
-        self._transport = AsyncTransport(base, key, timeout=timeout, verify=verify)
-        self._init_resources()
+        base, key = resolve_config(base_url, api_key, env_file=env_file)
+        self._transport = AsyncTransport(base, key, timeout=timeout, verify=verify, max_retries=max_retries)
+        self.sessions = AsyncSessionsResource(self)
+        self.proxies = AsyncProxiesResource(self)
+        self.groups = AsyncGroupsResource(self)
+
+    @property
+    def base_url(self) -> str:
+        return self._transport.base_url
+
+    async def me(self) -> Record:
+        """The user that owns the API key."""
+        return await self._transport.call("GET", "/me", parse=lambda d: Record(d["user"]))
 
     async def close(self) -> None:
         await self._transport.close()

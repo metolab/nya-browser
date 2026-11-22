@@ -131,16 +131,21 @@ class SessionWebAuthn {
 
   /** Called for every attached page target; resolves once the tab is armed (or arming gave up). */
   async pageAttached(targetId: string, cdpSessionId: string, url: string) {
-    this.urls.set(targetId, url);
+    if (url) this.urls.set(targetId, url);
     const existing = this.tabs.get(targetId);
     if (existing && existing.cdpSessionId !== cdpSessionId) {
+      if (url) existing.url = url;
       let set = this.spare.get(targetId);
       if (!set) this.spare.set(targetId, (set = new Set()));
       set.add(cdpSessionId);
       this.cdpToTarget.set(cdpSessionId, targetId);
+      if (this.enabled && !existing.authenticatorId) {
+        await this.withTimeout(this.arm(existing), ARM_TIMEOUT_MS);
+      }
       return;
     }
     const tab: Tab = existing || { targetId, cdpSessionId, url, authenticatorId: null, arming: null };
+    if (url) tab.url = url;
     this.tabs.set(targetId, tab);
     this.cdpToTarget.set(cdpSessionId, targetId);
     if (!this.enabled) return;
@@ -482,9 +487,15 @@ class SessionWebAuthn {
     this.syncProbe();
     const optionsChanged = JSON.stringify(was.options) !== JSON.stringify(config.options);
     await this.enqueue(async () => {
-      for (const tab of this.tabs.values()) {
-        if (!config.enabled) await this.disarm(tab);
-        else if (!was.enabled || optionsChanged || !tab.authenticatorId) await this.arm(tab);
+      for (const tab of [...this.tabs.values()]) {
+        if (!config.enabled) {
+          if (tab.arming) await this.withTimeout(tab.arming, ARM_TIMEOUT_MS);
+          await this.disarm(tab);
+        } else if (!was.enabled || optionsChanged || !tab.authenticatorId) {
+          await this.withTimeout(this.arm(tab), ARM_TIMEOUT_MS);
+        } else if (tab.arming) {
+          await this.withTimeout(tab.arming, ARM_TIMEOUT_MS);
+        }
       }
     });
   }

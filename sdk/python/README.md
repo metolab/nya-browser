@@ -1,6 +1,6 @@
 # nya-browser Python SDK
 
-用 Python 管理 Nya Browser 的会话、代理、分组和文件，并通过 CDP 控制会话里的浏览器。浏览器控制交给你自己的框架：Patchright / Playwright / Puppeteer / browser-use / 原始 CDP 都可以。
+用 Python 管理 Nya Browser 的会话、代理、分组、文件和 Passkey，并通过 CDP 或服务端轻量诊断接口控制与排查会话浏览器。浏览器自动化框架交给你自己选择：Patchright / Playwright / Puppeteer / browser-use / 原始 CDP 都可以。
 
 ## 安装
 
@@ -12,16 +12,26 @@ pip install "nya-browser[playwright] @ git+https://github.com/metolab/nya-browse
 
 连接已有浏览器不需要 `playwright install`。
 
-## 认证
+## 认证与配置
 
 在网页右下角菜单（或管理后台左下角）打开 **API Keys** 创建 Key。Key 的权限和创建它的账号完全一样：
 
-- 普通用户：列出、启动被授权的会话，开关自己的窗口，文件，CDP 控制。
-- 管理员：以上全部，加上创建/编辑/删除/停止会话，管理代理和分组。
+- 普通用户：列出、启动被授权的会话，开关自己的窗口，文件、诊断、Passkey 和 CDP 控制。
+- 管理员：以上全部，加上创建/编辑/删除/停止会话，查看日志、备份导出导入，管理代理和分组。
+
+配置加载优先级：**构造参数 / 命令行参数 > 环境变量 > 配置文件**（默认读取 `~/.config/nya-browser/env`）：
 
 ```bash
 export NYA_BASE_URL=https://example.com/nya-browser   # 含 BASE_PATH
 export NYA_API_KEY=nya_xxxxxxxxxx_...
+```
+
+也可以显式传入 `env_file` 与重试参数（幂等 `GET` 在网络瞬断 / 502 / 503 / 504 时默认自动退避重试 2 次）：
+
+```python
+from nya import Nya
+
+nya = Nya(env_file="./api.env", timeout=60.0, max_retries=2)
 ```
 
 ## 快速开始
@@ -29,37 +39,57 @@ export NYA_API_KEY=nya_xxxxxxxxxx_...
 ```python
 from nya import Nya
 
-nya = Nya()  # 读取 NYA_BASE_URL / NYA_API_KEY
+with Nya() as nya:
+    proxy = nya.proxies.create(
+        name="us-1", type="socks5", host="1.2.3.4", port=1080, username="u", password="p"
+    )
+    print(nya.proxies.test(proxy.id).exit_ip)
 
-proxy = nya.proxies.create(name="us-1", type="socks5", host="1.2.3.4", port=1080,
-                           username="u", password="p")
-print(nya.proxies.test(proxy.id).exit_ip)
-print(nya.proxies.probe(type="socks5", host="5.6.7.8", port=1080).ok)   # 不保存，只测试
+    # 不保存直接探测代理，可选验证目标站点连通性（不污染代理 lastTest）
+    probe = nya.proxies.probe(
+        type="socks5", host="5.6.7.8", port=1080, timeout_ms=8000, target_url="https://example.com"
+    )
+    print(probe.ok, probe.target.status)
 
-s = nya.sessions.create(name="shop-01", proxy_id=proxy.id,
-                        timezone="America/New_York", chrome_language="en-US")
+    s = nya.sessions.create(
+        name="shop-01",
+        proxy_id=proxy.id,
+        timezone="America/New_York",
+        chrome_language="en-US",
+    )
 
-with s.browser() as context:          # 自动启动会话，优先用 Patchright
-    page = context.pages[0] if context.pages else context.new_page()
-    page.goto("https://example.com")
-    print(page.title())
+    with s.browser() as context:      # 自动启动会话，优先用 Patchright
+        page = context.pages[0] if context.pages else context.new_page()
+        page.goto("https://example.com")
+        print(page.title())
 ```
+
+### 查询与定位会话
+
+```python
+# 按 id 或精确名称解析会话（不存在抛 NotFoundError，重名抛 ConflictError）
+s = nya.sessions.resolve("shop-01")
+
+# 服务端按条件过滤（不再本地拉全量遍历）
+running = nya.sessions.list(search="shop", running=True, redact=True)
+s = nya.sessions.get("SESSION_ID", redact=True)
+
+# 统一、不含明文密码的代理摘要（屏蔽 none / saved / custom 差异）
+ps = s.proxy_summary
+print(ps.kind, ps.type, ps.host, ps.port, ps.last_test)
+```
+
+所有核心模型（`Session`、`Proxy`、`ProxySummary`、`RuntimeInfo`、`Window`、`Tab`、`PageSummary`、`CdpClientInfo`、`Passkey`、`PasskeyEvent`）均提供显式类型属性，可选字段缺失返回 `None`；`Record.get("custom_proxy")` 也支持 `snake_case` 自动映射并递归包装嵌套字典和列表。
 
 ### 创建会话的选项
 
 - `timezone` / `chrome_language`：默认 `Asia/Shanghai`、`zh-CN`，不随代理出口变化。
-- `gpu_profile`、`hardware_concurrency`、`device_memory`：不传就由服务端按显卡档位和常见占比一起随机，搭配更可信（例如 GTX 1650 多配 4～6 核 / 8～16 GB，RTX 4090 多配 16～32 核 / 32 GB）。只传其中一部分时，剩下的会按已传的值搭配。
-  - `gpu_profile`：`native`（真实显卡，不伪装），或 `gtx-1050-ti`、`gtx-1060`、`gtx-1650`、`gtx-1660-super`、`rtx-2060`、`rtx-3060`、`rtx-3070`、`rtx-4060`、`rtx-4070`、`rtx-4090` 等 NVIDIA 桌面卡（GTX 10/16、RTX 20/30/40 全系）。
+- `gpu_profile`、`hardware_concurrency`、`device_memory`：不传就由服务端按显卡档位和常见占比一起随机搭配；只传其中一部分时，其余按已传的值搭配。
+  - `gpu_profile`：`native`（真实显卡，不伪装），或 `gtx-1050-ti`、`gtx-1060`、`gtx-1650`、`gtx-1660-super`、`rtx-2060`、`rtx-3060`、`rtx-3070`、`rtx-4060`、`rtx-4070`、`rtx-4090` 等 NVIDIA 桌面卡。
   - `hardware_concurrency`：2/4/6/8/10/12/16/20/24/32；`device_memory`：2/4/8/16/32（GB）。
 - `os`：`windows`（默认）/ `linux`；`windows_release`：`win11`（默认）/ `win10`。
 
-```python
-s = nya.sessions.create(name="shop-02")                       # 显卡、CPU、内存随机搭配
-s = nya.sessions.create(name="shop-03", gpu_profile="rtx-4070")  # CPU、内存按 RTX 4070 搭配
-print(s.fingerprint.gpu_profile, s.fingerprint.hardware_concurrency, s.fingerprint.device_memory)
-```
-
-`s.browser()` 给出的是会话自己的持久 context（Cookie、登录态都在里面）。**不要** 调 `browser.new_context()`，那会得到一个不带会话数据的临时 context。
+`s.browser()` 给出的是会话自己的持久 context（Cookie、登录态都在里面），同时在管理器实例上暴露 `.endpoint` 与 `.browser`。**不要** 调 `browser.new_context()`，那会得到一个不带会话数据的临时 context。
 
 ### 自己管理 Playwright
 
@@ -73,13 +103,15 @@ with sync_playwright() as pw:
 
 ### 异步
 
+`AsyncNya` 与 `AsyncSession` 和同步 API 一一对应，且拥有独立的异步类型签名（支持 `mypy` / `pyright` 完整静态检查）：
+
 ```python
 import asyncio
 from nya import AsyncNya
 
 async def main():
     async with AsyncNya() as nya:
-        s = await nya.sessions.get("SESSION_ID")
+        s = await nya.sessions.resolve("shop-01")
         async with s.browser() as context:
             page = context.pages[0]
             await page.goto("https://example.com")
@@ -87,9 +119,30 @@ async def main():
 asyncio.run(main())
 ```
 
-`AsyncNya` 的方法和 `Nya` 一一对应，全部需要 `await`。
+## 轻量页面诊断与 CDP 连接管理（无需启动 Playwright）
 
-## 其他框架
+服务端复用内部常驻浏览器 CDP 连接，不消耗外部 8 个并发 CDP 名额：
+
+```python
+# 列出标签页（纯本地 /json/list，零 JS 注入）
+for tab in s.tabs():
+    print(tab.target_id, tab.active, tab.url, tab.title)
+
+# 服务端截屏（支持 source="cdp" 默认，或 source="x11" 截桌面兜底）
+png = s.screenshot(save_to="./snap.png")
+x11_png = s.screenshot(source="x11", save_to="./desktop.png")
+
+# 轻量页面摘要（URL、标题、可见文本、可见交互元素）
+summary = s.page_summary(max_text=2000, max_elements=30)
+print(summary.url, summary.title, summary.ready_state)
+
+# 查看 / 清理僵尸 CDP 连接
+for c in s.cdp_clients():
+    print(c.id, c.actor_username, c.target, c.last_activity_at)
+s.kick_all_cdp_clients()
+```
+
+## 其他框架与本地转发
 
 ```python
 ep = s.ensure_running()      # 未运行就启动，并等到 CDP 可连
@@ -110,15 +163,11 @@ async with CdpClient.connect(ep) as cdp:
     targets = await cdp.send("Target.getTargets")
 ```
 
-### 本地转发
-
-只认 `http://127.0.0.1:9222` 这种地址的工具（Selenium `debuggerAddress`、chrome-devtools-mcp `--browserUrl`、`chrome://inspect`）可以用本地转发：
+只认 `http://127.0.0.1:9222` 的工具（Selenium `debuggerAddress`、chrome-devtools-mcp `--browserUrl`、`chrome://inspect`）可以用本地转发（仅绑定 `127.0.0.1`）：
 
 ```bash
-nya cdp-forward shop-01 --port 9222 --start
+nya-browser cdp-forward shop-01 --port 9222 --start
 ```
-
-转发端口不需要认证，只绑定 127.0.0.1。
 
 ## 会话的其他操作
 
@@ -128,10 +177,13 @@ s.set_proxy(other_proxy.id)          # 运行中就地切换，不重启浏览�
 s.set_proxy(custom="socks5://u:p@5.6.7.8:1080")   # 只属于这个会话的临时代理
 s.set_proxy(custom={"type": "ss", "host": "5.6.7.8", "port": 8388, "password": "p",
                     "extra": {"method": "aes-256-gcm"}, "via_proxy_id": front.id})
-s.test_proxy()                        # 测试当前代理的出口
+res = s.test_proxy(timeout_ms=10000, target_url="https://example.com")
 s.regenerate_fingerprint()
-s.restart()
+s.restart()                           # 返回 RuntimeInfo 并同步刷新 s.runtime
 s.stop()
+
+s.resize_display(1920, 1080)          # 调整桌面分辨率并最大化 Chrome
+s.logs("chrome", tail=200)            # 查看会话进程日志（管理员）
 
 s.files.upload(["./a.png"], dir=".")
 s.files.list(".")
@@ -140,7 +192,12 @@ s.files.download("report.pdf", "./out/")
 
 s.type_text("hello")                  # 系统级键盘输入，不经过 CDP
 s.set_clipboard("text")
+s.set_clipboard_image("./a.png")
+s.set_clipboard_files(["a.png"])
 s.windows.list()
+
+archive = s.export("./backups/")      # 导出会话归档（管理员）
+restored = nya.sessions.import_(archive)
 ```
 
 浏览器里的下载会落到会话文件夹，用 `s.files` 取回；Playwright 的 `download.save_as()` 在远程连接下不可用。网页上传文件请用 `set_input_files` 的内存文件形式（`{"name", "mimeType", "buffer"}`）。
@@ -151,7 +208,7 @@ s.windows.list()
 
 ```python
 s = nya.sessions.create("acct-1", webauthn={"enabled": True})   # 或对已有会话 s.webauthn.enable()
-# 默认 ctap2_1 / internal / 可发现凭据 / UV；其他选项同 CDP VirtualAuthenticatorOptions（snake_case）
+# 运行中 enable() 会同步等待所有已打开的标签页完成武装
 
 # 注册：在 with 块里触发，退出时等到对应事件
 with s.passkeys.expect("added", rp_id="aliyun.com") as ev:
@@ -163,29 +220,55 @@ with s.passkeys.expect("asserted", rp_id="aliyun.com"):
     page.click("text=通行密钥登录")
 
 # 迁移到另一个会话（或从自己的库恢复）
-other.passkeys.import_(cred)          # 也接受 list()/get() 的结果、CDP WebAuthn.getCredentials 的条目
+other.passkeys.import_(cred)
 
 s.passkeys.list(status="active")      # 全部凭据，含私钥；不传 status 时包含 replaced / deleted_by_rp
 s.passkeys.delete(cred["id"])
-s.passkeys.events(after=0)            # added / asserted / updated / deleted / replaced / imported / removed
+# 服务端按 kind / rp_id / order 过滤事件，每条事件均附带 origin 和 url
+s.passkeys.events(after=0, kind="added,asserted", rp_id="aliyun.com", order="desc")
 ```
 
-- 不用 `expect` 时：先 `cur = s.passkeys.cursor()` 再操作页面，然后 `s.passkeys.wait("added", after=cur)`。`wait` 返回游标之后第一条匹配的事件，已经发生的也算；不传 `after` 则只等之后的新事件。超时抛 `TimeoutError`。
-- 二进制字段都是标准 base64，和 CDP 一致。只有 `status` 为 `active` 的凭据会加载到浏览器；`replaced`（同一账号重新注册或导入了新凭据）和 `deleted_by_rp`（网站通过 Signal API 删除）留在库里，重新 `import_` 即可恢复成 `active`。
-- `sign_count` 由服务端维护，所有标签页共用一个计数；同一凭据导入多个会话后，各自计数，网站可能认为计数回退。
+- 开启后页面里 `isUserVerifyingPlatformAuthenticatorAvailable()` 返回 true，属于指纹面变化，所以默认关闭。开启前已加载的旧页面可能已缓存旧状态，需刷新页面网站才会显示通行密钥入口。
 - 开启后，CDP 连接里的 `WebAuthn.enable` / `disable` 会被忽略，其他 `WebAuthn.*` 命令会返回错误，请改用上面的接口。
-- 开启后页面里 `isUserVerifyingPlatformAuthenticatorAvailable()` 返回 true，属于指纹面变化，所以默认关闭。开启前已加载的页面需要刷新，网站才会显示通行密钥入口。开关需要管理员权限，凭据读写只需要会话访问权限。
-- 不支持 `has_prf` / `has_cred_blob`：这两类密钥 CDP 无法导出，标签页重建认证器后会变。
-- 克隆会话不复制凭据；导出/导入会话会带上凭据。
+
+## 命令行工具（`nya-browser`）
+
+安装 SDK 后自带 `nya-browser` CLI，默认读取环境变量或 `~/.config/nya-browser/env`（也可用 `--env-file` 指定），所有命令均支持 `--json`：
+
+```bash
+nya-browser sessions [--search Q] [--group ID] [--running|--stopped] [--json]
+nya-browser start <id-or-name> [--url URL]
+nya-browser stop <id-or-name>
+nya-browser restart <id-or-name> [--url URL]
+
+nya-browser tabs <id-or-name>
+nya-browser screenshot <id-or-name> -o snap.png [--source cdp|x11] [--format png|jpeg|webp] [--full-page]
+nya-browser summary <id-or-name> [--max-text 4000] [--max-elements 50]
+nya-browser logs <id-or-name> [--file chrome|x11vnc|openbox|xvfb] [--tail 200]
+nya-browser display <id-or-name> 1920 1080
+
+nya-browser cdp-url <id-or-name> [--start] [--with-token]
+nya-browser cdp-forward <id-or-name> --port 9222 --start
+nya-browser cdp-clients <id-or-name> [--kick ID | --kick-all]
+
+nya-browser proxy ls [--search Q]
+nya-browser proxy test <id-or-name> [--target-url https://example.com] [--timeout-ms 10000]
+
+nya-browser notepad get <id-or-name> [--mask]
+nya-browser notepad set <id-or-name> "notes..."    # 或 --stdin
+
+nya-browser passkeys ls <id-or-name> [--rp-id example.com] [--status active]
+nya-browser passkeys events <id-or-name> [--kind added,asserted] [--rp-id example.com]
+```
 
 ## 行为说明
 
 - 一个会话就是一个 Chrome，CDP 能看到这个会话的所有窗口，人和 Agent 可以同时操作。
 - `browser.close()` / `Browser.close` 只断开当前连接，不会关闭会话浏览器；停止会话请用 `s.stop()`。
-- 会话停止或浏览器重启时连接会被关闭（关闭码 4001 `session_stopped` / 4002 `browser_closed`），重新 `connect` 即可。
-- CDP 连接计入活跃状态，Agent 连着时不会触发空闲自动停止。
+- 会话停止、浏览器重启或连接被踢出时，CDP 连接会被关闭（关闭码 `4001` `session_stopped` / `4002` `browser_closed` / `4003` `kicked`），重新 `connect` 即可。
+- CDP 连接计入活跃状态，Agent 连着时不会触发空闲自动停止（服务端可配置 `NYA_CDP_IDLE_TIMEOUT_MINUTES` 自动清理长期无消息的僵尸连接）。
 - 每个会话最多 8 个并发 CDP 连接。
 
 ## 错误
 
-全部继承 `nya.NyaError`（带 `status`、`code`）：`AuthenticationError`(401)、`PermissionDeniedError`(403)、`NotFoundError`(404)、`ConflictError`(409，其中 `SessionNotRunningError`)、`RateLimitError`(429)、`ServiceUnavailableError`(502/503)、`SessionStoppedError`。
+全部继承 `nya.NyaError`（带 `status`、`code`）：`NyaTransportError`、`NyaTimeoutError`、`AuthenticationError`(401)、`PermissionDeniedError`(403)、`NotFoundError`(404)、`ConflictError`(409，其中 `SessionNotRunningError`)、`RateLimitError`(429，其中 `CdpClientLimitError`)、`ServiceUnavailableError`(502/503)、`SessionStoppedError`。

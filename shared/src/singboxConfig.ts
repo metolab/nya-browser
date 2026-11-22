@@ -23,6 +23,7 @@ export interface BuildSingboxConfigOptions {
   via?: SingboxProxyInput[];
   logPath?: string;
   blockLoopback?: boolean;
+  blockPrivate?: boolean;
 }
 
 function extraOf(proxy: SingboxProxyInput): ProxyExtra {
@@ -171,6 +172,7 @@ export function buildSingboxOutbound(
 export function buildSingboxConfig(opts: BuildSingboxConfigOptions): Record<string, unknown> {
   const listenHost = opts.listenHost || '127.0.0.1';
   const blockLoopback = opts.blockLoopback !== false;
+  const blockPrivate = opts.blockPrivate === true;
   const direct = opts.proxy.type === 'none';
   const via = direct ? [] : opts.via || [];
   const viaTags = via.map((_, i) => `via-${i}`);
@@ -181,10 +183,29 @@ export function buildSingboxConfig(opts: BuildSingboxConfigOptions): Record<stri
         ...via.map((hop, i) => buildSingboxOutbound(hop, { tag: viaTags[i], detour: viaTags[i + 1] })),
       ];
   const rules: Record<string, unknown>[] = [];
-  if (blockLoopback) {
+  if (blockLoopback || blockPrivate) {
     rules.push(
       { domain: ['localhost'], action: 'reject' },
       { ip_cidr: ['127.0.0.0/8', '::1/128', '0.0.0.0/8'], action: 'reject' },
+    );
+  }
+  if (blockPrivate) {
+    rules.push(
+      { domain_suffix: ['.localhost', '.local', '.internal'], action: 'reject' },
+      {
+        ip_cidr: [
+          '10.0.0.0/8',
+          '172.16.0.0/12',
+          '192.168.0.0/16',
+          '100.64.0.0/10',
+          '169.254.0.0/16',
+          '224.0.0.0/4',
+          'fc00::/7',
+          'fe80::/10',
+          'ff00::/8',
+        ],
+        action: 'reject',
+      },
     );
   }
   return {
