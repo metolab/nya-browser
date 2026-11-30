@@ -259,16 +259,17 @@ Nya 自己新增的文件（`nya_farbling.{h,cc}`、`nya_canvas_noise.{h,cc}`、
 |---|---|
 | `001-build-switches` | `--nya-*` 开关定义、渲染进程开关白名单、BUILD.gn 接入、`runtime_enabled_features.json5` |
 | `002-identity` | UA、UA-CH、`navigator.*` 身份、Device-Memory |
-| `003-canvas` | canvas 2D 读回噪声（`getImageData`、`toDataURL`、`toBlob`、`convertToBlob`） |
+| `003-canvas` | canvas 2D 读回噪声（`getImageData`、`toDataURL`、`toBlob`、`convertToBlob`，以及 `createImageBitmap`、`transferToImageBitmap`、WebGPU、`VideoFrame` 取 canvas 像素） |
 | `004-fonts` | 字体过滤、Windows 度量（Fontations scaler）、`queryLocalFonts()`、系统字体关键字 |
 | `005-system-ui-input` | 系统色、键盘布局、Windows 滚轮步进 |
-| `006-webgl-webgpu` | WebGL/WebGPU 型号伪装与 D3D11/D3D12 形态、GPU 进程初始化 |
+| `006-webgl-webgpu` | WebGL/WebGPU 型号伪装与 D3D11/D3D12 形态、GPU 进程初始化、WebGL 上传 2D canvas 时带噪声 |
 | `007-media-webrtc` | 媒体能力、设备列表与轨道名、WebRTC、WebCodecs、Web Audio 输出参数 |
 | `008-speech` | 本地与网络语音 |
 | `009-x11-display-registry` | 多 X display 连接、事件源、窗口 |
 | `010-x11-clipboard` | 按 display 的剪贴板 |
 | `011-x11-gpu-present` | readback 呈现、EGL 与 X display 解耦 |
 | `012-browser-windows` | 浏览器窗口、弹窗、窗口阴影与生命周期 |
+| `015-inspector-side-effects` | V8 inspector 给 CDP 客户端序列化 Error（描述和对象预览）时不执行页面代码：原型链上的非内置 `name`/`message`/`stack` getter 和 Proxy 一律跳过；`stack` 未格式化时按默认格式现拼，不调用 `Error.prepareStackTrace`、不写回缓存，读 `name`/`message` 会执行页面代码时省去头部。开着 Runtime 时，构造 Error 和抛出非 Error 值采集的调用栈不超过 `Error.stackTraceLimit`，console 调用最多采集 10 帧（原来都是 200），耗时不再随调用深度增长 |
 
 维护流程（`browser/scripts/patches.sh`）：源码树整棵纳入 git（tag `nya-base` 是打完 ungoogled 与 portablelinux 补丁、未做域名替换的状态），其上是 `nya/files`、每个补丁一个提交和最后的 `nya/domsub`（域名替换，不导出）。修改后用 `git commit --fixup` 和 `git rebase -i --autosquash nya-base` 并入对应补丁，再 `patches.sh export` 写回仓库；`patches.sh check` 只编译 Nya 改动的对象。`build.sh` 每次都从 `nya-base` 严格重放，补丁打不上就失败，产物与仓库内容一一对应；内容未变的文件保留 mtime，`out/` 保留，默认增量编译。升级 Chromium 时，把旧的 `browser/.portablelinux` 改名保留，改 `browser/VERSION` 后执行 `patches.sh prep`、`patches.sh init`，再用 `patches.sh rebase <旧树>/build/src` 做三方合并。
 
@@ -298,7 +299,8 @@ Linux 版 Chromium（151 起，157 相同）的系统字体和 Web 字体都走 
 - 像素资格：在区域内、alpha 大于 0、与上下左右四邻都不同，并且落在某两个邻居颜色的连线上（8 位取整误差内，严格居中），也就是两种颜色的混合。逐像素随机色（无论用 `fillRect` 还是路径画）几乎不可能满足。画布边缘的像素不参与。
 - 扰动：由会话种子和该像素及四邻的颜色哈希决定，约 1/8 的合格像素朝那两个邻居之一走一步（差值最大的通道变 1，其余按比例取整），所以灰色文字仍是灰色，纯色文字在透明背景上的非预乘颜色不变。判定只看原始像素，邻居取自真实画布（读回区域外扩 1 像素）。
 - 一致性：噪声作用在预乘的快照上，`getImageData` 只改写被扰动的像素，`toDataURL`、`toBlob`、`OffscreenCanvas.convertToBlob` 用扰动后的快照编码，所以多次读取、平移、1×1 与整块读取、编码再解码都一致；`putImageData` 回写后区域被扣除，不会叠加第二次。
-- 已知缺口：WebGL `texImage2D(canvas)`、`createImageBitmap(canvas)`、`transferControlToOffscreen` 的占位 canvas 读到的是原始像素，跨接口比较能看出差异；WebGL 和音频本身不加噪声。
+- 其他接口取 canvas 像素时把噪声烘焙进去：`createImageBitmap(canvas 或 OffscreenCanvas)`、`OffscreenCanvas.transferToImageBitmap()`（之后区域清空）、WebGL `texImage2D/texSubImage2D(canvas)`（走 CPU 上传）、WebGPU `copyExternalImageToTexture`、`new VideoFrame(canvas)`。2D `drawImage(canvas)` 不烘焙，只继承区域，所以噪声只加一次。
+- 已知缺口：`transferControlToOffscreen` 的占位 canvas、`captureStream()` 读到的是原始像素；WebGL 和音频本身不加噪声。
 
 
 ### 4.4 后端
@@ -312,7 +314,7 @@ Linux 版 Chromium（151 起，157 相同）的系统字体和 Web 字体都走 
 | `session/chromeConfig.ts` 的 `writeChromePreferences()` | 写入 Chrome on Windows 的默认字体（`webkit.webprefs.fonts.*`，按语言区分）；书签栏默认只在新标签页显示；切回 Linux 时清除这些值 |
 | `session/desktop.ts` 的 openbox 配置 | Windows 会话的底部工作区留出任务栏高度，使 `screen.availHeight` 与真机一致 |
 | `modules/cdp/gateway.ts` 的 `filterCommand()` | 通过网关的 CDP 客户端发来的身份覆盖命令直接回成功、不转给 Chrome：UA（`Emulation`/`Network.setUserAgentOverride`）、`setNavigatorOverrides`、语言、时区、CPU 核数、`setDeviceMetricsOverride`/`clear...`、`setVisibleSize`、开启触摸与 `setAutomationOverride`，以及改变窗口位置、尺寸或还原窗口的 `Browser.setWindowBounds`（非最大化窗口的边框没有模拟）。后端内部直连 CDP 端口，不受影响 |
-| `session/chromeConfig.ts` 的 `chromeFontEnv()` 与 `sessionManager.ts` 的 `startChrome()` | Windows 会话设置 `NYA_FONT_RASTER=dwrite`（补丁 `004-fonts`）和对应的 `FONTCONFIG_FILE`；Chrome 窗口映射后由 openbox 最大化（openbox 的应用规则会压掉 `--start-maximized`），Chrome 不再画客户端缩放边框，`innerWidth` 等于 `outerWidth`。Linux 会话不变 |
+| `session/chromeConfig.ts` 的 `chromeFontEnv()` 与 `sessionManager.ts` 的 `startChrome()` | Windows 会话设置 `NYA_FONT_RASTER=dwrite`（补丁 `004-fonts`）和对应的 `FONTCONFIG_FILE`；第一个 Chrome 窗口映射后由后端最大化，Chrome 不再画客户端缩放边框，`innerWidth` 等于 `outerWidth`。不传 `--start-maximized`、`--window-size`、`--window-position`（Chrome 会把它们套到每个新窗口上），openbox 也不强制普通窗口的最大化状态：CDP 新开的窗口（Playwright `newContext`）和 Ctrl+N 跟随已最大化的窗口，拖出的标签和指定尺寸的弹窗保持请求的大小，与 Windows Chrome 一致 |
 
 ### 4.5 前端
 
@@ -357,7 +359,7 @@ scripts/e2e-automation.mjs    # host runner: Playwright over the CDP gateway, de
 
 `e2e-automation.mjs` 在宿主机上运行（用仓库根目录的 `playwright`），经网关 `ws/cdp/<id>?token=<API Key>` 连接，探针页面用 HTTP 挂在容器网络的网关地址上（或 `NYA_PROBE_HOST`），X11 滚轮通过 `docker exec` 里的 `xdotool` 注入。`--external` 额外打开 rebrowser bot-detector、deviceandbrowserinfo、CreepJS、Pixelscan、Iphey，保存截图和页面文字供人工查看。
 
-已知失败两项。`cdp.runtimeEnable.protoName/protoMessage`：客户端开了 `Runtime.enable`（Playwright、Puppeteer 默认都开）时，V8 inspector 序列化 console 参数会调用 Error 原型链上的 `name`/`message` getter，rebrowser `runtimeEnableLeak` 和 deviceandbrowserinfo `isAutomatedWithCDP`、`isAutomatedWithCDPInWebWorker`、`hasInconsistentTimingResolution` 都由此判定。裸 CDP 不开 Runtime 时这四项全部为 false，后端内部的 CDP 连接不开 Runtime，不受影响。`window.maximized`：新 context 或 `window.open` 打开的窗口不会最大化（UI-06），inner 尺寸比主窗口小 4px 边框。
+`cdp.runtimeEnable.*` 针对 `Runtime.enable` 泄露（Playwright、Puppeteer 默认都开）：未修复时 V8 inspector 序列化 console 参数和未捕获异常会调用 Error 原型链上的 `name` getter，并通过内置 `stack` getter 调用 `Error.prepareStackTrace`，rebrowser `runtimeEnableLeak` 和 deviceandbrowserinfo `isAutomatedWithCDP`、`isAutomatedWithCDPInWebWorker` 都由此判定，补丁 `015` 修复。Chrome 不连 CDP 时也会用 `Error.prototype.toString` 格式化 console 的第一个参数，所以 `protoName`/`protoMessage` 允许每次调用读一次，`prepareStackTrace` 必须为 0。`depthCost.*` 对应 deviceandbrowserinfo 的 `hasInconsistentTimingResolution`：分别在 10 层和 200 层调用深度下测 throw Error、throw 字符串和 `console.debug` 的耗时，未修复时 inspector 采集 200 帧调用栈，深层慢 5 到 15 倍，比值须小于 2。`canvas.copiesMatchRead` 比较 `drawImage`、WebGL、`createImageBitmap`、`transferToImageBitmap`、`VideoFrame` 拿到的像素和 `getImageData`。`window.maximized` 检查默认 context 和新 context 的窗口都最大化；`window.popupSize` 用 `window.open(..., 'popup,width=500,height=400')` 检查弹窗保持请求的大小，Chrome 按工具栏首选高度计算弹窗边框，inner 高度可能少 1px（未与真机对比）。
 
 ### 5.2 探针服务与安全上下文
 

@@ -24,7 +24,10 @@ namespace nya {
 // anti-aliasing. A chosen pixel takes one step towards one of the two, so it
 // stays on that blend (grey text stays grey). Choice and step depend only on
 // the session seed and the pixel's neighbourhood: reads are stable,
-// translation invariant and agree between getImageData, toDataURL and toBlob.
+// translation invariant and agree between getImageData, toDataURL, toBlob and
+// the copies other APIs take (ImageBitmap, WebGL, WebGPU, VideoFrame). A 2D
+// drawImage of a canvas carries the region over instead of baking the noise
+// in, so the noise is applied once.
 PLATFORM_EXPORT bool CanvasNoiseEnabled();
 
 // Canvas pixel rects that may hold anti-aliased content.

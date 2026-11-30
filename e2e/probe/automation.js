@@ -8,9 +8,12 @@
   let phase = 'load';
 
   // --- CDP Runtime.enable: console.* serializes errors only while a client
-  // has the Runtime domain enabled.
-  const runtimeHits = { ownStack: 0, protoName: 0, protoMessage: 0, previewGetter: 0 };
+  // has the Runtime domain enabled. Chrome formats the first console argument
+  // with Error.prototype.toString even without a client, so one name/message
+  // read per call is the baseline.
+  const runtimeHits = { calls: 0, ownStack: 0, protoName: 0, protoMessage: 0, prepareStackTrace: 0, uncaught: 0, previewGetter: 0 };
   function runtimeProbe() {
+    runtimeHits.calls += 1;
     const own = new Error('own');
     Object.defineProperty(own, 'stack', {
       configurable: true,
@@ -41,6 +44,14 @@
     });
     console.debug(new MessageError());
 
+    const prepare = Error.prepareStackTrace;
+    Error.prepareStackTrace = (err, frames) => {
+      runtimeHits.prepareStackTrace += 1;
+      return prepare ? prepare(err, frames) : '';
+    };
+    console.debug(new Error('prepare'));
+    Error.prepareStackTrace = prepare;
+
     const plain = {};
     Object.defineProperty(plain, 'x', {
       enumerable: true,
@@ -52,6 +63,57 @@
     console.debug(plain);
   }
   runtimeProbe();
+  setTimeout(() => {
+    const prepare = Error.prepareStackTrace;
+    Error.prepareStackTrace = (err, frames) => {
+      runtimeHits.uncaught += 1;
+      return prepare ? prepare(err, frames) : '';
+    };
+    setTimeout(() => {
+      Error.prepareStackTrace = prepare;
+    }, 0);
+    throw new Error('nya-uncaught');
+  }, 0);
+
+  // Throwing and console calls cost the same at any stack depth unless the
+  // inspector records deeper stacks while Runtime is enabled (the
+  // deviceandbrowserinfo timing check fits cost against depth).
+  const atDepth = (n, fn) => (n > 0 ? atDepth(n - 1, fn) : fn());
+  const timeAt = (depth, body, reps) =>
+    atDepth(depth, () => {
+      const t0 = performance.now();
+      for (let i = 0; i < reps; i += 1) body();
+      return performance.now() - t0;
+    });
+  const depthBodies = {
+    error: [500, () => {
+      try {
+        throw new Error('probe');
+      } catch (err) {
+        return err.stack.length;
+      }
+    }],
+    string: [1000, () => {
+      try {
+        throw 'probe';
+      } catch (err) {
+        return err;
+      }
+    }],
+    console: [50, () => console.debug('probe')],
+  };
+  function depthChecks() {
+    for (const [key, [reps, body]] of Object.entries(depthBodies)) {
+      let shallow = Infinity;
+      let deep = Infinity;
+      for (let round = 0; round < 6; round += 1) {
+        shallow = Math.min(shallow, timeAt(10, body, reps));
+        deep = Math.min(deep, timeAt(200, body, reps));
+      }
+      const ratio = deep / Math.max(shallow, 0.1);
+      add(`cdp.runtimeEnable.depthCost.${key}`, ratio < 2, { shallowMs: +shallow.toFixed(2), deepMs: +deep.toFixed(2), ratio: +ratio.toFixed(2) });
+    }
+  }
 
   // --- Main-world hooks: automation that calls DOM APIs from the page's world
   // shows up in the stack (sourceURL markers, foreign frames).
@@ -323,26 +385,61 @@
         URL.revokeObjectURL(url);
       }
       add('canvas.offscreen', offscreen === 0 && blobDiff === 0, { vsHtmlCanvas: offscreen, convertToBlobVsRead: blobDiff });
-      // WebGL reads the canvas without noise: the count is what the noise
-      // changed, and also what a cross-API comparison would see.
-      let webgl = null;
-      try {
-        const gl = document.createElement('canvas').getContext('webgl');
-        if (gl) {
-          const tex = gl.createTexture();
-          gl.bindTexture(gl.TEXTURE_2D, tex);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
-          const fb = gl.createFramebuffer();
-          gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-          const px = new Uint8Array(300 * 40 * 4);
-          gl.readPixels(0, 0, 300, 40, gl.RGBA, gl.UNSIGNED_BYTE, px);
-          webgl = diffCount(html, px);
+      add('canvas.hash', null, { hash: fnv(html) });
+    }
+    {
+      // Every other API that copies a canvas sees the pixels getImageData
+      // returns, and drawImage of a canvas does not noise them twice.
+      const [c, g] = canvas(300, 40);
+      drawText(g, { bg: '#fff' });
+      const html = read(g);
+      const gl = document.createElement('canvas').getContext('webgl');
+      const viaWebGL = (source) => {
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        const fb = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        const px = new Uint8Array(300 * 40 * 4);
+        gl.readPixels(0, 0, 300, 40, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px;
+      };
+      const copies = {};
+      const attempt = async (key, fn) => {
+        try {
+          copies[key] = await fn();
+        } catch (err) {
+          copies[key] = String((err && err.message) || err);
         }
-      } catch (err) {
-        webgl = String(err);
+      };
+      await attempt('drawImage', () => {
+        const [, f] = canvas(300, 40);
+        f.drawImage(c, 0, 0);
+        return diffCount(html, read(f));
+      });
+      if (gl) {
+        await attempt('webgl', () => diffCount(html, viaWebGL(c)));
+        await attempt('createImageBitmap', async () => diffCount(html, viaWebGL(await createImageBitmap(c))));
+        await attempt('transferToImageBitmap', () => {
+          const oc = new OffscreenCanvas(300, 40);
+          const og = oc.getContext('2d');
+          drawText(og, { bg: '#fff' });
+          const od = og.getImageData(0, 0, 300, 40).data;
+          return diffCount(od, viaWebGL(oc.transferToImageBitmap()));
+        });
       }
-      add('canvas.noisePixels', null, { vsWebGL: webgl, hash: fnv(html) });
+      await attempt('videoFrame', async () => {
+        const frame = new VideoFrame(c, { timestamp: 0 });
+        try {
+          const px = new Uint8Array(frame.allocationSize({ format: 'RGBA' }));
+          await frame.copyTo(px, { format: 'RGBA' });
+          return diffCount(html, px);
+        } finally {
+          frame.close();
+        }
+      });
+      add('canvas.copiesMatchRead', Object.values(copies).every((n) => n === 0), copies);
     }
   }
 
@@ -375,9 +472,14 @@
   function automationChecks() {
     runtimeProbe();
     add('cdp.runtimeEnable.ownStack', runtimeHits.ownStack === 0, { hits: runtimeHits.ownStack });
-    add('cdp.runtimeEnable.protoName', runtimeHits.protoName === 0, { hits: runtimeHits.protoName });
-    add('cdp.runtimeEnable.protoMessage', runtimeHits.protoMessage === 0, { hits: runtimeHits.protoMessage });
+    add('cdp.runtimeEnable.protoName', runtimeHits.protoName <= runtimeHits.calls, { hits: runtimeHits.protoName, calls: runtimeHits.calls });
+    add('cdp.runtimeEnable.protoMessage', runtimeHits.protoMessage <= runtimeHits.calls, { hits: runtimeHits.protoMessage, calls: runtimeHits.calls });
+    add('cdp.runtimeEnable.prepareStackTrace', runtimeHits.prepareStackTrace === 0 && runtimeHits.uncaught === 0, {
+      console: runtimeHits.prepareStackTrace,
+      uncaught: runtimeHits.uncaught,
+    });
     add('cdp.runtimeEnable.previewGetter', runtimeHits.previewGetter === 0, { hits: runtimeHits.previewGetter });
+    depthChecks();
 
     const wd = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
     const native = !!wd && typeof wd.get === 'function' && /\[native code\]/.test(Function.prototype.toString.call(wd.get));

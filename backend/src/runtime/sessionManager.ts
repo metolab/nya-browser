@@ -273,7 +273,6 @@ async function startChrome(runtime: SessionRuntime) {
   const args = chromeArgs(
     runtime.id,
     runtime.localProxyPort,
-    runtime.lastGeom || parseWh(SCREEN_INIT),
     cdpPort,
     fingerprint,
     startUrl,
@@ -307,8 +306,8 @@ async function startChrome(runtime: SessionRuntime) {
   void startChromeLifecycle(runtime.id, cdpPort).catch((err) => {
     console.warn(`[chrome-lifecycle] session=${runtime.id} attach failed:`, errMsg(err));
   });
-  // Chrome runs maximized to the work area above the taskbar: openbox ignores
-  // --start-maximized, so maximize once the window maps.
+  // Chrome runs maximized to the work area above the taskbar. The first window
+  // has no maximized window to follow, so maximize it once it maps.
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline && runtime.chrome && !(await displayHasBrowserWindow(runtime.display))) {
     await sleep(250);

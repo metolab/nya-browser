@@ -113,6 +113,25 @@ function maximizedCheck(identity) {
   return { id: 'window.maximized', pass, detail: { inner: identity.inner, outer: identity.outer, screenXY: identity.screenXY, avail: [availW, availH] } };
 }
 
+// A sized popup keeps the requested viewport instead of following the maximized window.
+async function popupCheck(page) {
+  await page.evaluate(() => {
+    const button = document.createElement('button');
+    button.id = 'nya-popup';
+    button.textContent = 'popup';
+    button.style.cssText = 'position:fixed;left:40px;top:40px;z-index:9';
+    button.onclick = () => window.open('about:blank', 'nya-popup', 'popup,width=500,height=400');
+    document.body.append(button);
+  });
+  const [popup] = await Promise.all([page.waitForEvent('popup', { timeout: 10000 }), page.click('#nya-popup')]);
+  await sleep(1500);
+  const size = await popup.evaluate(() => [innerWidth, innerHeight, outerWidth, outerHeight]);
+  await popup.close();
+  // Chrome sizes the popup frame from the toolbar's preferred height, which can leave the viewport 1px short.
+  const pass = Math.abs(size[0] - 500) <= 1 && Math.abs(size[1] - 400) <= 1;
+  return { id: 'window.popupSize', pass, detail: { inner: size.slice(0, 2), outer: size.slice(2), want: [500, 400] } };
+}
+
 function compareIdentity(base, other) {
   const diff = {};
   for (const key of IDENTITY_KEYS) {
@@ -202,7 +221,7 @@ async function main() {
     const defaultContext = browser.contexts()[0];
     const page = await defaultContext.newPage();
     const first = await runProbe(page, base, { x11Display: runtime.display ?? null });
-    first.checks.push(wheelCheck(first, osName), maximizedCheck(first.identity));
+    first.checks.push(wheelCheck(first, osName), maximizedCheck(first.identity), await popupCheck(page));
     await page.close();
 
     const overrides = {

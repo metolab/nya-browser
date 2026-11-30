@@ -24,6 +24,58 @@ index 46eac99..23d7b7e 100644
    virtual bool IsComposited() const = 0;
  
    // Called when the entire tab is backgrounded or unbackgrounded.
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.cc b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.cc
+index 295709b..053d43f 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.cc
+@@ -62,6 +62,21 @@ void CanvasRenderingContextHost::Trace(Visitor* visitor) const {
+   GarbageCollectedMixin::Trace(visitor);
+ }
+ 
++const nya::CanvasNoiseRegion* CanvasRenderingContextHost::NyaNoiseRegion()
++    const {
++  const CanvasRenderingContext* context = RenderingContext();
++  return context ? context->NyaNoiseRegion() : nullptr;
++}
++
++// static
++const nya::CanvasNoiseRegion* CanvasRenderingContextHost::NyaNoiseRegionOf(
++    CanvasImageSource* source) {
++  if (!source || (!source->IsCanvasElement() && !source->IsOffscreenCanvas())) {
++    return nullptr;
++  }
++  return static_cast<CanvasRenderingContextHost*>(source)->NyaNoiseRegion();
++}
++
+ void CanvasRenderingContextHost::RecordCanvasSizeToUMA() {
+   if (did_record_canvas_size_to_uma_)
+     return;
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h
+index 674d3dd..afa3f22 100644
+--- a/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h
++++ b/third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h
+@@ -30,6 +30,10 @@ namespace cc {
+ class Layer;
+ }
+ 
++namespace nya {
++class CanvasNoiseRegion;
++}
++
+ namespace blink {
+ 
+ class CanvasRenderingContext;
+@@ -72,6 +76,10 @@ class CORE_EXPORT CanvasRenderingContextHost : public GarbageCollectedMixin,
+   virtual bool OriginClean() const = 0;
+   virtual void SetOriginTainted() = 0;
+   virtual CanvasRenderingContext* RenderingContext() const = 0;
++  // Readback noise region of a 2D context, null for other contexts.
++  const nya::CanvasNoiseRegion* NyaNoiseRegion() const;
++  static const nya::CanvasNoiseRegion* NyaNoiseRegionOf(
++      CanvasImageSource* source);
+   virtual CanvasResourceDispatcher* GetOrCreateResourceDispatcher() = 0;
+   virtual void DiscardResourceDispatcher() = 0;
+ 
 diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
 index 3da40c3..67b024c 100644
 --- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
@@ -46,6 +98,39 @@ index 3da40c3..67b024c 100644
    }
  
    if (!image_bitmap) {
+diff --git a/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc b/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
+index 828f244..d3a30a6 100644
+--- a/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
++++ b/third_party/blink/renderer/core/imagebitmap/image_bitmap.cc
+@@ -41,6 +41,7 @@
+ #include "third_party/blink/renderer/platform/heap/cross_thread_handle.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/image-decoders/image_decoder.h"
++#include "third_party/blink/renderer/platform/nya/nya_canvas_noise.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/main_thread.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/worker_pool.h"
+@@ -373,6 +374,9 @@ ImageBitmap::ImageBitmap(HTMLCanvasElement* canvas,
+     return;
+   scoped_refptr<StaticBitmapImage> input =
+       To<StaticBitmapImage>(image_input.get());
++  if (const nya::CanvasNoiseRegion* region = canvas->NyaNoiseRegion()) {
++    input = nya::ApplyCanvasNoise(std::move(input), *region);
++  }
+ 
+   const ParsedOptions parsed_options = ParseOptions(options, crop_rect, input);
+   if (DstBufferSizeHasOverflow(parsed_options))
+@@ -398,6 +402,10 @@ ImageBitmap::ImageBitmap(OffscreenCanvas* offscreen_canvas,
+ 
+   if (status != kNormalSourceImageStatus)
+     return;
++  if (const nya::CanvasNoiseRegion* region =
++          offscreen_canvas->NyaNoiseRegion()) {
++    input = nya::ApplyCanvasNoise(std::move(input), *region);
++  }
+ 
+   const ParsedOptions parsed_options = ParseOptions(options, crop_rect, input);
+   if (DstBufferSizeHasOverflow(parsed_options))
 diff --git a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc b/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
 index 41ed6d0..444d43e 100644
 --- a/third_party/blink/renderer/core/offscreencanvas/offscreen_canvas.cc
@@ -92,7 +177,7 @@ index 0bbf295..7c8bf07 100644
    SkPixmap data_pixmap = data->GetSkPixmap();
  
 diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
-index 0d2d486..2d39ca2 100644
+index 0d2d486..1cd7a5d 100644
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
 +++ b/third_party/blink/renderer/modules/canvas/canvas2d/canvas_2d_recorder_context.cc
 @@ -146,6 +146,7 @@
@@ -132,7 +217,7 @@ index 0d2d486..2d39ca2 100644
    Draw<OverdrawOp::kDrawImage>(
        /*draw_func=*/
        [this, image_source, image, src_rect, dst_rect, respect_orientation](
-@@ -2344,6 +2353,75 @@ void Canvas2DRecorderContext::drawImage(CanvasImageSource* image_source,
+@@ -2344,6 +2353,67 @@ void Canvas2DRecorderContext::drawImage(CanvasImageSource* image_source,
        image_source->IsOpaque() ? CanvasRenderingContext2DState::kOpaqueImage
                                 : CanvasRenderingContext2DState::kNonOpaqueImage,
        CanvasPerformanceMonitor::DrawType::kImage);
@@ -182,16 +267,8 @@ index 0d2d486..2d39ca2 100644
 +    nya_draw_resamples_ = true;
 +    return;
 +  }
-+  CanvasRenderingContextHost* host = nullptr;
-+  if (image_source->IsCanvasElement()) {
-+    host = static_cast<HTMLCanvasElement*>(image_source);
-+  } else if (image_source->IsOffscreenCanvas()) {
-+    host = static_cast<OffscreenCanvas*>(image_source);
-+  }
-+  const CanvasRenderingContext* context =
-+      host ? host->RenderingContext() : nullptr;
 +  const nya::CanvasNoiseRegion* source =
-+      context ? context->NyaNoiseRegion() : nullptr;
++      CanvasRenderingContextHost::NyaNoiseRegionOf(image_source);
 +  if (!source) {
 +    return;
 +  }
@@ -208,7 +285,7 @@ index 0d2d486..2d39ca2 100644
  }
  
  bool Canvas2DRecorderContext::RectContainsTransformedRect(
-@@ -2623,6 +2701,7 @@ void Canvas2DRecorderContext::drawMesh(
+@@ -2623,6 +2693,7 @@ void Canvas2DRecorderContext::drawMesh(
  
    SkRect bounds = SkRect::BoundsOrEmpty(vertex_data->data());
  
@@ -216,7 +293,7 @@ index 0d2d486..2d39ca2 100644
    Draw<OverdrawOp::kNone>(
        /*draw_func=*/
        [&image, &vertex_data, &uv_data, &index_data](
-@@ -2642,6 +2721,7 @@ void Canvas2DRecorderContext::drawMesh(
+@@ -2642,6 +2713,7 @@ void Canvas2DRecorderContext::drawMesh(
        image_source->IsOpaque() ? CanvasRenderingContext2DState::kOpaqueImage
                                 : CanvasRenderingContext2DState::kNonOpaqueImage,
        CanvasPerformanceMonitor::DrawType::kOther);
@@ -284,10 +361,26 @@ index 1b81f30..5fa402b 100644
    sk_sp<PaintFilter> StateGetFilter() final;
  
 diff --git a/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
-index 1cd2588..0a8593a 100644
+index 1cd2588..afa121c 100644
 --- a/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
 +++ b/third_party/blink/renderer/modules/canvas/offscreencanvas2d/offscreen_canvas_rendering_context_2d.cc
-@@ -376,6 +376,7 @@ void OffscreenCanvasRenderingContext2D::WillDraw(
+@@ -333,12 +333,14 @@ ImageBitmap* OffscreenCanvasRenderingContext2D::TransferToImageBitmap(
+   if (!InitializeBacking()) {
+     return nullptr;
+   }
+-  scoped_refptr<StaticBitmapImage> image = GetImage();
++  scoped_refptr<StaticBitmapImage> image =
++      nya::ApplyCanvasNoise(GetImage(), nya_noise_region_);
+   if (!image)
+     return nullptr;
+   image->SetOriginClean(OriginClean());
+ 
+   ResetBacking();
++  nya_noise_region_.Clear();
+   Host()->DiscardResources();
+ 
+   return MakeGarbageCollected<ImageBitmap>(std::move(image));
+@@ -376,6 +378,7 @@ void OffscreenCanvasRenderingContext2D::WillDraw(
      const gfx::Rect& dirty_rect,
      CanvasPerformanceMonitor::DrawType draw_type) {
    CHECK(HasBacking());
@@ -309,3 +402,63 @@ index f9a30fa..a6445cc 100644
    void Reset() override;
    // CanvasRenderingContext - ActiveScriptWrappable
    // This method will avoid this class to be garbage collected, as soon as
+diff --git a/third_party/blink/renderer/modules/webcodecs/video_frame.cc b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+index 72273e3..7c154c5 100644
+--- a/third_party/blink/renderer/modules/webcodecs/video_frame.cc
++++ b/third_party/blink/renderer/modules/webcodecs/video_frame.cc
+@@ -46,6 +46,7 @@
+ #include "third_party/blink/renderer/core/frame/deprecation/deprecation.h"
+ #include "third_party/blink/renderer/core/geometry/dom_rect_read_only.h"
+ #include "third_party/blink/renderer/core/html/canvas/canvas_image_source.h"
++#include "third_party/blink/renderer/core/html/canvas/canvas_rendering_context_host.h"
+ #include "third_party/blink/renderer/core/html/canvas/predefined_color_space.h"
+ #include "third_party/blink/renderer/core/html/media/html_video_element.h"
+ #include "third_party/blink/renderer/core/imagebitmap/image_bitmap.h"
+@@ -68,6 +69,7 @@
+ #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
+ #include "third_party/blink/renderer/platform/graphics/video_frame_image_util.h"
+ #include "third_party/blink/renderer/platform/heap/cross_thread_handle.h"
++#include "third_party/blink/renderer/platform/nya/nya_canvas_noise.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_copier_base.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/blink/renderer/platform/wtf/hash_map.h"
+@@ -742,6 +744,13 @@ VideoFrame* VideoFrame::Create(ScriptState* script_state,
+                                       "Invalid source state");
+     return nullptr;
+   }
++  if (const nya::CanvasNoiseRegion* region =
++          CanvasRenderingContextHost::NyaNoiseRegionOf(image_source)) {
++    if (auto* bitmap = DynamicTo<StaticBitmapImage>(image.get())) {
++      image = nya::ApplyCanvasNoise(scoped_refptr<StaticBitmapImage>(bitmap),
++                                    *region);
++    }
++  }
+ 
+   const auto timestamp = base::Microseconds(
+       (init && init->hasTimestamp()) ? init->timestamp() : 0);
+diff --git a/third_party/blink/renderer/modules/webgpu/external_image_utils.cc b/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
+index 62affb7..d207256 100644
+--- a/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
++++ b/third_party/blink/renderer/modules/webgpu/external_image_utils.cc
+@@ -17,6 +17,7 @@
+ #include "third_party/blink/renderer/platform/graphics/gpu/webgpu_mailbox_texture.h"
+ #include "third_party/blink/renderer/platform/graphics/skia/skia_utils.h"
+ #include "third_party/blink/renderer/platform/graphics/unaccelerated_static_bitmap_image.h"
++#include "third_party/blink/renderer/platform/nya/nya_canvas_noise.h"
+ 
+ namespace blink {
+ namespace {
+@@ -56,6 +57,13 @@ std::optional<ExternalImageSource> GetExternalImageSourceFromCanvasImageSource(
+     // but developer can do nothing. Return nullptr and issue an noop.
+     return {};
+   }
++  if (const nya::CanvasNoiseRegion* region =
++          CanvasRenderingContextHost::NyaNoiseRegionOf(source)) {
++    if (auto* image = DynamicTo<StaticBitmapImage>(image_for_canvas.get())) {
++      image_for_canvas = nya::ApplyCanvasNoise(
++          scoped_refptr<StaticBitmapImage>(image), *region);
++    }
++  }
+ 
+   // TODO(https://crbug.com/40278208): It would be better if
+   // GetSourceImageForCanvas() would always return a StaticBitmapImage.

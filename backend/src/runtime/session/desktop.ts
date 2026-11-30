@@ -105,9 +105,11 @@ function writeOpenboxConfig(home: string, bottomMargin = 0) {
     </context>
   </mouse>
   <applications>
+    <!-- No <maximized> here: openbox keeps the state Chrome maps with, so new
+         windows follow a maximized one while torn-off tabs and sized popups
+         stay restored. -->
     <application class="*">
       <decor>no</decor>
-      <maximized>no</maximized>
       <layer>normal</layer>
     </application>
     <application class="*hromium*" type="dialog">

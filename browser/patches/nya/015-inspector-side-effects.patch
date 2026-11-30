@@ -1,0 +1,291 @@
+diff --git a/v8/src/debug/debug-interface.cc b/v8/src/debug/debug-interface.cc
+index 60ad0de..ce90c34 100644
+--- a/v8/src/debug/debug-interface.cc
++++ b/v8/src/debug/debug-interface.cc
+@@ -21,8 +21,11 @@
+ #include "src/debug/debug-property-iterator.h"
+ #include "src/debug/debug-stack-trace-iterator.h"
+ #include "src/debug/debug.h"
++#include "src/execution/messages.h"
+ #include "src/execution/vm-state-inl.h"
+ #include "src/heap/heap.h"
++#include "src/objects/call-site-info-inl.h"
++#include "src/objects/debug-objects-inl.h"
+ #include "src/objects/js-generator-inl.h"
+ #include "src/objects/script-inl.h"
+ #include "src/objects/shared-function-info-inl.h"
+@@ -377,6 +380,56 @@ MaybeLocal<Context> GetCreationContext(Local<Object> value) {
+   END_ALLOW_USE_DEPRECATED();
+ }
+ 
++MaybeLocal<Value> GetErrorStackWithoutSideEffects(Local<Object> error) {
++  i::Isolate* isolate = i::Isolate::Current();
++  EnterV8NoScriptNoExceptionScope api_scope(isolate);
++  i::ThrowOnJavascriptExecution no_script(isolate);
++  v8::TryCatch try_catch(reinterpret_cast<v8::Isolate*>(isolate));
++  i::DirectHandle<i::JSReceiver> receiver = Utils::OpenDirectHandle(*error);
++  if (!i::IsJSObject(*receiver) || i::IsAccessCheckNeeded(*receiver)) {
++    return MaybeLocal<Value>();
++  }
++  i::ErrorUtils::StackPropertyLookupResult lookup =
++      i::ErrorUtils::GetErrorStackProperty(isolate, receiver);
++  i::Handle<i::FixedArray> raw;
++  if (i::IsErrorStackData(*lookup.error_stack)) {
++    auto data = i::Cast<i::ErrorStackData>(lookup.error_stack);
++    if (data->HasFormattedStack()) {
++      return Utils::ToLocal(
++          i::DirectHandle<i::Object>(data->formatted_stack(), isolate));
++    }
++    raw = i::handle(data->raw_data_for_call_site_infos(), isolate);
++  } else if (i::IsFixedArray(*lookup.error_stack)) {
++    raw = i::Cast<i::FixedArray>(lookup.error_stack);
++  } else {
++    return Utils::ToLocal(i::DirectHandle<i::Object>(lookup.error_stack));
++  }
++  raw = i::CallSiteInfo::ExpandDeferredFrames(isolate, raw);
++  i::IncrementalStringBuilder builder(isolate);
++  i::Handle<i::String> header;
++  if (i::ErrorUtils::ToString(
++          isolate, receiver,
++          i::ErrorUtils::ToStringMessageSource::kPreferOriginalMessage)
++          .ToHandle(&header)) {
++    builder.AppendString(header);
++  } else {
++    if (isolate->is_execution_terminating()) return MaybeLocal<Value>();
++    try_catch.Reset();
++  }
++  uint32_t count =
++      raw->ulength().value() / i::CallSiteInfo::Fields::kCount;
++  for (uint32_t index = 0; index < count; ++index) {
++    builder.AppendCStringLiteral("\n    at ");
++    i::SerializeCallSiteInfo(
++        isolate, i::CallSiteInfo::ConstructFromRawData(isolate, raw, index),
++        &builder);
++    if (try_catch.HasCaught()) return MaybeLocal<Value>();
++  }
++  i::DirectHandle<i::String> result;
++  if (!builder.Finish().ToHandle(&result)) return MaybeLocal<Value>();
++  return Utils::ToLocal(result);
++}
++
+ void ChangeBreakOnException(Isolate* isolate, ExceptionBreakState type) {
+   i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+   i::DisallowJavascriptExecutionDebugOnly no_execution(i_isolate);
+diff --git a/v8/src/debug/debug-interface.h b/v8/src/debug/debug-interface.h
+index 9e4522f..89c85a8 100644
+--- a/v8/src/debug/debug-interface.h
++++ b/v8/src/debug/debug-interface.h
+@@ -106,6 +106,17 @@ V8_EXPORT_PRIVATE bool GetPrivateMembers(Local<Context> context,
+  */
+ MaybeLocal<Context> GetCreationContext(Local<Object> value);
+ 
++/**
++ * Returns the stack of |error| without running script: a stack that has
++ * already been formatted as is, otherwise the default format built from the
++ * captured call sites. Error.prepareStackTrace is not consulted, the
++ * "name: message" header is left out when reading it would run script, and
++ * nothing is cached, so the first script read of error.stack still formats it
++ * as usual.
++ */
++V8_EXPORT_PRIVATE MaybeLocal<Value> GetErrorStackWithoutSideEffects(
++    Local<Object> error);
++
+ enum ExceptionBreakState {
+   NoBreakOnException = 0,
+   BreakOnCaughtException = 1,
+diff --git a/v8/src/execution/isolate.cc b/v8/src/execution/isolate.cc
+index a712c80..6a024ea 100644
+--- a/v8/src/execution/isolate.cc
++++ b/v8/src/execution/isolate.cc
+@@ -1754,45 +1754,31 @@ MaybeDirectHandle<JSObject> Isolate::CaptureAndSetErrorStack(
+ 
+   // Capture the "simple stack trace" for the error.stack property,
+   // which can be disabled by setting Error.stackTraceLimit to a non
+-  // number value or simply deleting the property. If the inspector
+-  // is active, and requests more stack frames than the JavaScript
+-  // program itself, we collect up to the maximum.
++  // number value or simply deleting the property. The inspector gets
++  // no more frames than the JavaScript program, so the cost of
++  // constructing an Error does not grow with the stack depth while a
++  // CDP client has the Runtime domain enabled.
+   int stack_trace_limit = 0;
+   if (GetStackTraceLimit(this, &stack_trace_limit)) {
+-    int limit = stack_trace_limit;
+-    if (capture_stack_trace_for_uncaught_exceptions_ &&
+-        !(stack_trace_for_uncaught_exceptions_options_ &
+-          StackTrace::kExposeFramesAcrossSecurityOrigins)) {
+-      // Collect up to the maximum of what the JavaScript program and
+-      // the inspector want. There's a special case here where the API
+-      // can ask the stack traces to also include cross-origin frames,
+-      // in which case we collect a separate trace below. Note that
+-      // the inspector doesn't use this option, so we could as well
+-      // just deprecate this in the future.
+-      if (limit < stack_trace_for_uncaught_exceptions_frame_limit_) {
+-        limit = stack_trace_for_uncaught_exceptions_frame_limit_;
+-      }
+-    }
+     call_site_infos_or_formatted_stack =
+-        CaptureSimpleStackTrace(this, limit, mode, caller);
++        CaptureSimpleStackTrace(this, stack_trace_limit, mode, caller);
+   }
+   DirectHandle<Object> error_stack = call_site_infos_or_formatted_stack;
+ 
+-  // Next is the inspector part: Depending on whether we got a "simple
+-  // stack trace" above and whether that's usable (meaning the API
+-  // didn't request to include cross-origin frames), we remember the
+-  // cap for the stack trace (either a positive limit indicating that
+-  // the Error.stackTraceLimit value was below what was requested via
+-  // the API, or a negative limit to indicate the opposite), or we
+-  // collect a "detailed stack trace" eagerly and stash that away.
++  // Next is the inspector part: the "detailed stack trace" is derived
++  // from the simple one above, or is empty when there is none, unless
++  // the API asked to include cross-origin frames, in which case it is
++  // collected separately.
+   if (capture_stack_trace_for_uncaught_exceptions_) {
+     DirectHandle<StackTraceInfo> stack_trace;
+-    if (IsUndefined(*call_site_infos_or_formatted_stack) ||
+-        (stack_trace_for_uncaught_exceptions_options_ &
+-         StackTrace::kExposeFramesAcrossSecurityOrigins)) {
++    if (stack_trace_for_uncaught_exceptions_options_ &
++        StackTrace::kExposeFramesAcrossSecurityOrigins) {
+       stack_trace = CaptureDetailedStackTrace(
+           stack_trace_for_uncaught_exceptions_frame_limit_,
+           stack_trace_for_uncaught_exceptions_options_);
++    } else if (IsUndefined(*call_site_infos_or_formatted_stack)) {
++      stack_trace =
++          factory()->NewStackTraceInfo(factory()->empty_fixed_array());
+     } else {
+       auto raw_data_for_call_site_infos =
+           Cast<FixedArray>(call_site_infos_or_formatted_stack);
+@@ -3720,10 +3706,17 @@ Handle<JSMessageObject> Isolate::CreateMessage(DirectHandle<Object> exception,
+       stack_trace = GetDetailedStackTrace(Cast<JSObject>(exception));
+     }
+     if (stack_trace.is_null()) {
+-      // Not an error object, we capture stack and location at throw site.
++      // Not an error object, we capture stack and location at throw site,
++      // no deeper than an Error constructed here would.
++      int limit = stack_trace_for_uncaught_exceptions_frame_limit_;
++      if (!(stack_trace_for_uncaught_exceptions_options_ &
++            StackTrace::kExposeFramesAcrossSecurityOrigins)) {
++        int stack_trace_limit = 0;
++        GetStackTraceLimit(this, &stack_trace_limit);
++        limit = std::min(limit, stack_trace_limit);
++      }
+       stack_trace = CaptureDetailedStackTrace(
+-          stack_trace_for_uncaught_exceptions_frame_limit_,
+-          stack_trace_for_uncaught_exceptions_options_);
++          limit, stack_trace_for_uncaught_exceptions_options_);
+     }
+   }
+   MessageLocation computed_location;
+diff --git a/v8/src/inspector/v8-debugger.cc b/v8/src/inspector/v8-debugger.cc
+index 553064f..856e6ba 100644
+--- a/v8/src/inspector/v8-debugger.cc
++++ b/v8/src/inspector/v8-debugger.cc
+@@ -32,6 +32,10 @@ namespace {
+ static const size_t kMaxAsyncTaskStacks = 8 * 1024;
+ static const size_t kMaxExternalParents = 1 * 1024;
+ static const int kNoBreakpointId = 0;
++// Frames a console call (and other non-full captures) records while a client
++// has the Runtime domain enabled; one otherwise. Bounded like the default
++// Error.stackTraceLimit so the cost does not grow with the stack depth.
++static const int kMaxRuntimeStackSizeToCapture = 10;
+ 
+ template <typename Map>
+ void cleanupExpiredWeakPointers(Map& map) {
+@@ -1437,7 +1441,8 @@ std::unique_ptr<V8StackTraceImpl> V8Debugger::captureStackTrace(
+     m_inspector->forEachSession(
+         contextGroupId, [this, &stackSize](V8InspectorSessionImpl* session) {
+           if (session->runtimeAgent()->enabled()) {
+-            stackSize = maxCallStackSizeToCapture();
++            stackSize = std::min(maxCallStackSizeToCapture(),
++                                 kMaxRuntimeStackSizeToCapture);
+           }
+         });
+   }
+diff --git a/v8/src/inspector/value-mirror.cc b/v8/src/inspector/value-mirror.cc
+index ac78cea..5cfbb9d 100644
+--- a/v8/src/inspector/value-mirror.cc
++++ b/v8/src/inspector/value-mirror.cc
+@@ -268,6 +268,9 @@ bool isBuiltinGetter(v8::Local<v8::Function> function) {
+   return function->ScriptId() == v8::UnboundScript::kNoScriptId;
+ }
+ 
++// Reads |name| the way script would, but gives up instead of running page
++// code: a proxy or a non-builtin getter anywhere on the prototype chain yields
++// nothing, and the builtin "stack" accessor is read without running script.
+ v8::MaybeLocal<v8::Value> getErrorProperty(v8::Local<v8::Context> context,
+                                            v8::Local<v8::Object> object,
+                                            v8::Local<v8::String> name) {
+@@ -275,32 +278,35 @@ v8::MaybeLocal<v8::Value> getErrorProperty(v8::Local<v8::Context> context,
+   v8::TryCatch tryCatch(isolate);
+   v8::MicrotasksScope microtasksScope(context,
+                                       v8::MicrotasksScope::kDoNotRunMicrotasks);
+-  v8::Local<v8::Value> descriptor;
+-  if (!object->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor)) {
+-    tryCatch.Reset();
+-    return object->Get(context, name);
+-  }
+-  if (!descriptor->IsObject()) return object->Get(context, name);
++  v8::Local<v8::String> getKey = toV8String(isolate, "get");
++  v8::Local<v8::String> valueKey = toV8String(isolate, "value");
++  for (v8::Local<v8::Value> current = object; current->IsObject();
++       current = current.As<v8::Object>()->GetPrototype()) {
++    v8::Local<v8::Object> holder = current.As<v8::Object>();
++    if (holder->IsProxy()) return v8::MaybeLocal<v8::Value>();
++    v8::Local<v8::Value> descriptor;
++    if (!holder->GetOwnPropertyDescriptor(context, name).ToLocal(&descriptor)) {
++      return v8::MaybeLocal<v8::Value>();
++    }
++    if (!descriptor->IsObject()) continue;
+ 
+-  v8::Local<v8::Object> descriptorObject = descriptor.As<v8::Object>();
+-  v8::Local<v8::Value> getDescriptor;
+-  if (!descriptorObject->HasOwnProperty(context, toV8String(isolate, "get"))
+-           .FromJust()) {
+-    tryCatch.Reset();
+-    return object->Get(context, name);
+-  }
+-  if (!descriptorObject->Get(context, toV8String(isolate, "get"))
+-           .ToLocal(&getDescriptor)) {
+-    tryCatch.Reset();
++    v8::Local<v8::Object> descriptorObject = descriptor.As<v8::Object>();
++    if (descriptorObject->HasOwnProperty(context, valueKey).FromMaybe(false)) {
++      return descriptorObject->Get(context, valueKey);
++    }
++    v8::Local<v8::Value> getter;
++    if (!descriptorObject->HasOwnProperty(context, getKey).FromMaybe(false) ||
++        !descriptorObject->Get(context, getKey).ToLocal(&getter) ||
++        !getter->IsFunction() ||
++        !isBuiltinGetter(getter.As<v8::Function>())) {
++      return v8::MaybeLocal<v8::Value>();
++    }
++    if (name->StringEquals(toV8String(isolate, "stack"))) {
++      return v8::debug::GetErrorStackWithoutSideEffects(object);
++    }
+     return object->Get(context, name);
+   }
+-
+-  if (getDescriptor->IsFunction() &&
+-      !isBuiltinGetter(getDescriptor.As<v8::Function>())) {
+-    return v8::MaybeLocal<v8::Value>();
+-  }
+-
+-  return object->Get(context, name);
++  return v8::Undefined(isolate);
+ }
+ 
+ // Build a description from an exception using the following pattern:
+@@ -1642,7 +1648,11 @@ bool ValueMirror::getProperties(v8::Local<v8::Context> context,
+                                                           v8Name)) {
+             v8::TryCatch tryCatchFunction(isolate);
+             v8::Local<v8::Value> value;
+-            if (object->Get(context, v8Name).ToLocal(&value)) {
++            v8::MaybeLocal<v8::Value> maybeValue =
++                name == "stack"
++                    ? v8::debug::GetErrorStackWithoutSideEffects(object)
++                    : object->Get(context, v8Name);
++            if (maybeValue.ToLocal(&value)) {
+               if (value->IsPromise() &&
+                   value.As<v8::Promise>()->State() == v8::Promise::kRejected) {
+                 value.As<v8::Promise>()->MarkAsHandled();

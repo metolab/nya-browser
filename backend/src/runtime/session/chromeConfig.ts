@@ -12,12 +12,9 @@ import {
   windowsFontPrefs,
   writeWindowsFontconfig,
 } from '../windowsFonts.js';
-import { sessionTaskbarPx } from './desktopWindows.js';
 import { gpuBackend, hostNvidiaDeviceId } from './gpu.js';
 import { sessionLocaleOf } from './isolation.js';
-import { envOn, parseWh } from './proc.js';
-import { SCREEN_INIT } from './state.js';
-import type { Geom } from './types.js';
+import { envOn } from './proc.js';
 
 // Chrome's Preferences and Local State files: free-form JSON.
 type ChromePrefs = Record<string, any>;
@@ -360,7 +357,6 @@ export function chromeExitProfile(sessionId: string, fingerprint: FingerprintCon
 export function chromeArgs(
   sessionId: string,
   localProxyPort: number | null,
-  geom: Geom = parseWh(SCREEN_INIT),
   cdpPort: number | null = null,
   fingerprint: FingerprintConfig | null = null,
   startUrl: string | null = null,
@@ -443,11 +439,10 @@ export function chromeArgs(
     '--disable-session-crashed-bubble',
     '--hide-crash-restore-bubble',
     '--password-store=basic',
-    '--start-maximized',
-    '--window-position=0,0',
-    // X11Window shrinks a screen-sized window by 1px; start Windows sessions at
-    // the work area so the maximized window is the full 1920 wide.
-    `--window-size=${geom.w},${geom.h - sessionTaskbarPx(sessionId)}`,
+    // No --start-maximized / --window-size / --window-position: Chrome applies
+    // them to every window, so CDP and Ctrl+N windows would open restored and
+    // sized popups or torn-off tabs at the screen size. The first window is
+    // maximized once it maps; later ones follow it like on Windows.
     ...(homeUrl === NEW_TAB_URL ? [] : [`--homepage=${homeUrl}`]),
     `--lang=${language}`,
     `--accept-lang=${acceptLang}`,

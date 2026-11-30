@@ -12,3 +12,4 @@ nya/011-x11-gpu-present.patch
 nya/012-browser-windows.patch
 nya/013-webauthn-env-ownership.patch
 nya/014-webauthn-gpm-identity.patch
+nya/015-inspector-side-effects.patch
