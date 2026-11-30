@@ -294,6 +294,11 @@ std::string HexId(uint64_t seed, uint64_t salt) {
 
 }  // namespace
 
+std::optional<uint64_t> FarblingSeed() {
+  const Config& cfg = GetConfig();
+  return cfg.has_seed ? std::optional<uint64_t>(cfg.seed) : std::nullopt;
+}
+
 std::optional<unsigned> HardwareConcurrency() {
   return GetConfig().hardware_concurrency;
 }

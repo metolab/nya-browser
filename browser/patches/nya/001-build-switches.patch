@@ -158,13 +158,15 @@ index cea2f37..9109642 100644
      "//media/capture/mojom:video_capture_mojom_support",
      "//mojo/public/cpp/system",
 diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
-index 57ebaaa..c2aec0d 100644
+index 57ebaaa..56da4e6 100644
 --- a/third_party/blink/renderer/platform/BUILD.gn
 +++ b/third_party/blink/renderer/platform/BUILD.gn
-@@ -1162,6 +1162,8 @@ component("platform") {
+@@ -1162,6 +1162,10 @@ component("platform") {
      "graphics/image.h",
      "graphics/image_data_buffer.cc",
      "graphics/image_data_buffer.h",
++    "nya/nya_canvas_noise.cc",
++    "nya/nya_canvas_noise.h",
 +    "nya/nya_farbling.cc",
 +    "nya/nya_farbling.h",
      "graphics/image_decoder_wrapper.cc",

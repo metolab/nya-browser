@@ -288,6 +288,7 @@ nya-browser passkeys events <id-or-name> [--kind added,asserted] [--rp-id exampl
 
 - 一个会话就是一个 Chrome，CDP 能看到这个会话的所有窗口，人和 Agent 可以同时操作。
 - `browser.close()` / `Browser.close` 只断开当前连接，不会关闭会话浏览器；停止会话请用 `s.stop()`。
+- 改写身份的覆盖命令会被网关吞掉（直接返回成功）：UA、平台、语言、时区、CPU 核数、设备尺寸、触摸模拟、`navigator.webdriver`，以及改变窗口尺寸的 `Browser.setWindowBounds`。所以 `new_context(viewport=..., locale=..., timezone_id=..., user_agent=...)` 这些参数不生效，页面尺寸以会话窗口为准。
 - 会话停止、浏览器重启或连接被踢出时，CDP 连接会被关闭（关闭码 `4001` `session_stopped` / `4002` `browser_closed` / `4003` `kicked`），重新 `connect` 即可。
 - CDP 连接计入活跃状态，Agent 连着时不会触发空闲自动停止（服务端可配置 `NYA_CDP_IDLE_TIMEOUT_MINUTES` 自动清理长期无消息的僵尸连接）。
 - 每个会话最多 8 个并发 CDP 连接。

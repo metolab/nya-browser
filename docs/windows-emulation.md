@@ -102,7 +102,7 @@ Windows 目标值写"以基准为准"的项，最终以第 5.3 节采集的真�
 | GFX-07 | WebGPU 适配器信息 | `adapter.info` 的 vendor、architecture、device、description | Vulkan 后端格式 | D3D12 后端格式 | 补丁 `006-webgl-webgpu` | pattern | P2 |
 | GFX-08 | WebGPU limits 与 features | `adapter.limits`、`adapter.features` | Vulkan 值 | D3D12 值 | 新补丁：配置表覆盖 | set、num | P2 |
 | GFX-09 | 无 GPU 时的表现 | 上述全部 | SwiftShader | 真实 Windows 很少用 SwiftShader | 后端在 `windows` 加 SwiftShader 组合时给出警告 | verify | P2 |
-| GFX-10 | 渲染哈希 | canvas、WebGL `readPixels` 哈希 | 已加噪声 | 同会话稳定，跨会话不同 | 补丁 `003-canvas-audio`、`006-webgl-webgpu` | stability | 已有 |
+| GFX-10 | 渲染哈希 | canvas 2D 读回、WebGL `readPixels` 哈希 | canvas 2D 只扰动抗锯齿像素（见 4.3 的 canvas 噪声）；WebGL 是真实输出 | 同会话稳定，跨会话不同 | 补丁 `003-canvas` 与 `nya_canvas_noise.cc` | stability | 已有 |
 
 e2e 里 GFX 行的编号按采集分组：GFX-01 WebGL1、GFX-02 WebGL2（渲染器、参数、精度、扩展）、GFX-03 WebGPU 适配器信息、GFX-04 WebGPU features、GFX-05 WebGPU limits、GFX-06 WGSL 语言特性与 `getPreferredCanvasFormat()`。每组都在基准里有 WebGL 数据的所有上下文（主线程、Dedicated Worker、Shared Worker、iframe）各比一次，行名带 `@上下文` 后缀。
 
@@ -115,7 +115,7 @@ e2e 里 GFX 行的编号按采集分组：GFX-01 WebGL1、GFX-02 WebGL2（渲染
 | FNT-03 | Windows 专有字体的字宽 | Segoe UI、Microsoft YaHei、Consolas 等的 `measureText` 宽度 | 名字挂在 Liberation 等字体上，字宽不对 | 与基准一致 | 换成字宽兼容的字体，或使用真实字体（授权待决） | deviation | P3 |
 | FNT-04 | Emoji 渲染与字宽 | canvas 画 emoji、测外框 | Noto Color Emoji | Segoe UI Emoji | 同 FNT-03 | deviation | P3 |
 | FNT-05 | 字形步进宽度（advance） | 14 种字体 × 15 个小数字号 × 4 个字符（`0`、`年`、`a`、`W`）的 span 宽度 | Fontations 线性步进或 hinting 取整 | DirectWrite：有 EBLC 位图 strike 的字号走 GDI classic 整数像素步进（宋体、MS Gothic 等），其余为 natural 模式的设计单位步进 | 补丁 `004-fonts`（`SkTypeface_fontations.cpp`） | num（0.002px） | 完成 |
-| FNT-06 | 文字光栅化 | canvas `fillText` 像素 | Fontations 灰度抗锯齿 | DirectWrite ClearType | 只靠噪声掩盖 | deviation（仅参考） | P3 |
+| FNT-06 | 文字光栅化 | canvas `fillText` 像素 | Fontations 灰度抗锯齿 | DirectWrite ClearType | 未实现；canvas 噪声只改少量抗锯齿像素，不改变栅格化方式 | deviation（仅参考） | P3 |
 
 ### 3.4 主题、屏幕与窗口（UI）
 
@@ -140,7 +140,7 @@ e2e 里 GFX 行的编号按采集分组：GFX-01 WebGL1、GFX-02 WebGL2（渲染
 | MED-04 | 语音列表 | `speechSynthesis.getVoices()` | 只有 Google 网络语音（补丁 `008-speech`） | Microsoft 本地语音（如 Huihui、Kangkang、Yaoyao、David、Zira、Mark，按系统语言）加 Google 网络语音 | 新补丁：本地语音列表注入；`speak()` 的行为另行评估 | set | P2 |
 | MED-05 | WebRTC 编解码能力 | `RTCRtpSender/RTCRtpReceiver.getCapabilities('video'/'audio')` | 待测 | 以基准为准 | 新补丁 | set | P2 |
 | MED-06 | 音频上下文参数 | `AudioContext` 的 `sampleRate`、`baseLatency`、`outputLatency`、`destination.maxChannelCount` | PulseAudio 或虚拟声卡的值 | 以基准为准（WASAPI） | 新补丁 | num | P2 |
-| MED-07 | 音频指纹 | OfflineAudioContext 哈希 | 已加噪声（补丁 `003-canvas-audio`） | 稳定性 | 已有 | stability | 已有 |
+| MED-07 | 音频指纹 | OfflineAudioContext 哈希 | 真实输出，不加噪声 | 同会话稳定 | 无 | stability | 已有 |
 
 ### 3.6 API 面（API）
 
@@ -173,7 +173,7 @@ Chrome 157 真机基准接入后，探针里每一项能拿到的数据都有对
 | API-04 | `queryLocalFonts` 的可用性与权限状态 | exact |
 | DEV-01 | 电池、蓝牙、related apps、媒体设备、通知、presence | exact |
 | DEV-02 | 授权前的 `enumerateDevices()`：每种设备一条、`deviceId`/`label`/`groupId` 全部为空，种类覆盖基准 | policy |
-| HASH-01 | canvas、WebGL、音频哈希都能生成（数值按会话噪声变化，稳定性由 STAB-FP 检查） | present |
+| HASH-01 | canvas、WebGL、音频哈希都能生成（canvas 2D 按会话噪声变化，WebGL 与音频是真实输出；稳定性由 STAB-FP 检查） | present |
 | CTX-01 | 主线程、Dedicated/Shared/Service Worker、iframe 的全部身份字段（版本号归一化后） | exact |
 | HDR-01 | 导航、各上下文 fetch、iframe 导航的全部请求头；另检查导航的 `sec-ch-viewport-width` 等于 `innerWidth` | exact、consistency |
 | ALL-01 | 主报告里未被专项规则认领的所有 section | exact |
@@ -253,15 +253,15 @@ export const OS_PROFILES = {
 
 ### 4.3 Chromium 补丁
 
-Nya 自己新增的文件（`nya_farbling.{h,cc}`、`chrome/browser/ui/nya/*`、X11 readback 缓存）按 Chromium 路径放在 `browser/src/`，构建时整体复制进源码树；对 Chromium 原有文件的修改按子系统切成补丁（`browser/patches/series`），每个文件只属于一个补丁：
+Nya 自己新增的文件（`nya_farbling.{h,cc}`、`nya_canvas_noise.{h,cc}`、`chrome/browser/ui/nya/*`、X11 readback 缓存）按 Chromium 路径放在 `browser/src/`，构建时整体复制进源码树；对 Chromium 原有文件的修改按子系统切成补丁（`browser/patches/series`），每个文件只属于一个补丁：
 
 | 补丁 | 范围 |
 |---|---|
 | `001-build-switches` | `--nya-*` 开关定义、渲染进程开关白名单、BUILD.gn 接入、`runtime_enabled_features.json5` |
 | `002-identity` | UA、UA-CH、`navigator.*` 身份、Device-Memory |
-| `003-canvas-audio` | canvas 与音频噪声 |
+| `003-canvas` | canvas 2D 读回噪声（`getImageData`、`toDataURL`、`toBlob`、`convertToBlob`） |
 | `004-fonts` | 字体过滤、Windows 度量（Fontations scaler）、`queryLocalFonts()`、系统字体关键字 |
-| `005-system-ui-input` | 系统色、键盘布局 |
+| `005-system-ui-input` | 系统色、键盘布局、Windows 滚轮步进 |
 | `006-webgl-webgpu` | WebGL/WebGPU 型号伪装与 D3D11/D3D12 形态、GPU 进程初始化 |
 | `007-media-webrtc` | 媒体能力、设备列表与轨道名、WebRTC、WebCodecs、Web Audio 输出参数 |
 | `008-speech` | 本地与网络语音 |
@@ -290,6 +290,16 @@ Linux 版 Chromium（151 起，157 相同）的系统字体和 Web 字体都走 
 
 所有分支都以 `--nya-os=windows` 为条件，`linux` 模式不追加任何 `--nya-os*` 参数，行为与补丁前一致。WebGL/WebGPU 的伪装另外要求真实 GPU 是 NVIDIA（`EmulatesWindowsGpu`），SwiftShader 会话保持原样。
 
+**滚轮**：Windows 上一格滚轮滚三行、每行 100/3 像素，`deltaY` 为 100，`wheelDeltaY` 仍是 120；X11 给的是 120 像素。补丁 `005-system-ui-input` 在 Windows 会话里把非精确滚动（非触控板、非整页）的像素增量改为每格 100，格数不变。
+
+**canvas 噪声**（补丁 `003-canvas`，与操作系统无关，有 `--nya-fp-seed` 就开启）：旧方案随机翻转字节，纯色区域和角落像素都会变，Pixelscan、Iphey 能直接识别。新方案只碰抗锯齿像素：
+
+- 资格区域：每个 2D 上下文记录文字、路径、`drawElement`、缩放或变换过的 `drawImage`/`drawMesh` 画过的设备矩形（外扩 1 像素）；`fillRect`、`strokeRect`、`putImageData`、1:1 的图片不加入。1:1 地画另一个 canvas 时继承源 canvas 的区域。`putImageData`、`clearRect`（仅平移变换）从区域中扣除，`reset` 和改尺寸清空。
+- 像素资格：在区域内、alpha 大于 0、与上下左右四邻都不同，并且落在某两个邻居颜色的连线上（8 位取整误差内，严格居中），也就是两种颜色的混合。逐像素随机色（无论用 `fillRect` 还是路径画）几乎不可能满足。画布边缘的像素不参与。
+- 扰动：由会话种子和该像素及四邻的颜色哈希决定，约 1/8 的合格像素朝那两个邻居之一走一步（差值最大的通道变 1，其余按比例取整），所以灰色文字仍是灰色，纯色文字在透明背景上的非预乘颜色不变。判定只看原始像素，邻居取自真实画布（读回区域外扩 1 像素）。
+- 一致性：噪声作用在预乘的快照上，`getImageData` 只改写被扰动的像素，`toDataURL`、`toBlob`、`OffscreenCanvas.convertToBlob` 用扰动后的快照编码，所以多次读取、平移、1×1 与整块读取、编码再解码都一致；`putImageData` 回写后区域被扣除，不会叠加第二次。
+- 已知缺口：WebGL `texImage2D(canvas)`、`createImageBitmap(canvas)`、`transferControlToOffscreen` 的占位 canvas 读到的是原始像素，跨接口比较能看出差异；WebGL 和音频本身不加噪声。
+
 
 ### 4.4 后端
 
@@ -301,6 +311,7 @@ Linux 版 Chromium（151 起，157 相同）的系统字体和 Web 字体都走 
 | `session/chromeConfig.ts` 的 `chromeArgs()` | 追加 `--nya-os*`、`--nya-os-voices`、`--enable-blink-features=WebShare,WebBluetooth`；有真实 Windows 字体时不再传 `--nya-fonts` 过滤 |
 | `session/chromeConfig.ts` 的 `writeChromePreferences()` | 写入 Chrome on Windows 的默认字体（`webkit.webprefs.fonts.*`，按语言区分）；书签栏默认只在新标签页显示；切回 Linux 时清除这些值 |
 | `session/desktop.ts` 的 openbox 配置 | Windows 会话的底部工作区留出任务栏高度，使 `screen.availHeight` 与真机一致 |
+| `modules/cdp/gateway.ts` 的 `filterCommand()` | 通过网关的 CDP 客户端发来的身份覆盖命令直接回成功、不转给 Chrome：UA（`Emulation`/`Network.setUserAgentOverride`）、`setNavigatorOverrides`、语言、时区、CPU 核数、`setDeviceMetricsOverride`/`clear...`、`setVisibleSize`、开启触摸与 `setAutomationOverride`，以及改变窗口位置、尺寸或还原窗口的 `Browser.setWindowBounds`（非最大化窗口的边框没有模拟）。后端内部直连 CDP 端口，不受影响 |
 | `session/chromeConfig.ts` 的 `chromeFontEnv()` 与 `sessionManager.ts` 的 `startChrome()` | Windows 会话设置 `NYA_FONT_RASTER=dwrite`（补丁 `004-fonts`）和对应的 `FONTCONFIG_FILE`；Chrome 窗口映射后由 openbox 最大化（openbox 的应用规则会压掉 `--start-maximized`），Chrome 不再画客户端缩放边框，`innerWidth` 等于 `outerWidth`。Linux 会话不变 |
 
 ### 4.5 前端
@@ -340,7 +351,13 @@ e2e/fixtures/windows/allowlist.json                 # expected diffs, each with 
 e2e/fixtures/linux/157/snapshot.json                # linux regression snapshot
 scripts/e2e-os.mjs            # runner: create sessions, collect, compare, print matrix
 e2e/tests/os-profile.spec.ts  # Playwright UI test for the new option (T8)
+e2e/probe/automation.{html,js}  # automation traces + canvas noise consistency
+scripts/e2e-automation.mjs    # host runner: Playwright over the CDP gateway, default and new context, X11 wheel, optional external sites
 ```
+
+`e2e-automation.mjs` 在宿主机上运行（用仓库根目录的 `playwright`），经网关 `ws/cdp/<id>?token=<API Key>` 连接，探针页面用 HTTP 挂在容器网络的网关地址上（或 `NYA_PROBE_HOST`），X11 滚轮通过 `docker exec` 里的 `xdotool` 注入。`--external` 额外打开 rebrowser bot-detector、deviceandbrowserinfo、CreepJS、Pixelscan、Iphey，保存截图和页面文字供人工查看。
+
+已知失败两项。`cdp.runtimeEnable.protoName/protoMessage`：客户端开了 `Runtime.enable`（Playwright、Puppeteer 默认都开）时，V8 inspector 序列化 console 参数会调用 Error 原型链上的 `name`/`message` getter，rebrowser `runtimeEnableLeak` 和 deviceandbrowserinfo `isAutomatedWithCDP`、`isAutomatedWithCDPInWebWorker`、`hasInconsistentTimingResolution` 都由此判定。裸 CDP 不开 Runtime 时这四项全部为 false，后端内部的 CDP 连接不开 Runtime，不受影响。`window.maximized`：新 context 或 `window.open` 打开的窗口不会最大化（UI-06），inner 尺寸比主窗口小 4px 边框。
 
 ### 5.2 探针服务与安全上下文
 
@@ -425,7 +442,7 @@ GFX 和 MED-HW 行需要宿主机有与基准同型号的 NVIDIA 显卡；没有
 以下差异属于驱动层、闭源组件、真机硬件或 Chromium 版本差，改造量超出范围，已写入 `allowlist.json`（每条带原因）或在此登记：
 
 1. **JS 栈深度**：Windows 与 Linux 版 Chrome 的栈上限相同（V8 主线程约 984 KB，Blink worker 500 KB），帧大小也相同：解释器下的递归深度（下限）本地 iframe 为 12516，真机为 12460。Windows 模式因此不改任何栈大小。实际读数在下限到约 1.45 倍之间波动，取决于并发 Sparkplug 代码何时就绪；真机 worker 的两次读数（8876、9020）就是被抬高后的值，Linux 同样的上限下也能测到。
-2. **文字栅格化**：步进宽度、垂直度量已按 DirectWrite 对齐（FNT-02、FNT-05 全部通过），但字形像素仍由 Fontations 灰度抗锯齿生成，不是 ClearType，canvas 文字像素与真机不同，只靠会话噪声掩盖。韩文 Malgun Gothic 的符号字形外框有细微差异。
+2. **文字栅格化**：步进宽度、垂直度量已按 DirectWrite 对齐（FNT-02、FNT-05 全部通过），但字形像素仍由 Fontations 灰度抗锯齿生成，不是 ClearType，canvas 文字像素与真机不同。canvas 噪声只让哈希按会话变化，掩盖不了灰度与 ClearType 的差别。韩文 Malgun Gothic 的符号字形外框有细微差异。
 3. **WebGL**：`WEBGL_draw_buffers`、`OVR_multiview2`、`WEBGL_provoking_vertex` 在 D3D11 上有。Linux 上 ANGLE 的 EGL 后端固定 `eglBindAPI(EGL_OPENGL_ES_API)`，NVIDIA 给出的是 OpenGL ES 3.2 上下文，而这三个扩展依赖桌面 GL 特性，换 GPU 后端才能暴露。
 4. **WebGPU 全局对象**：`GPUSubgroupMatrixConfig` 等取决于宿主显卡驱动；Linux 模式在 GPU 主机上（带 `--enable-unsafe-webgpu`）还会出现 `GPUResourceTable`。
 5. **硬件媒体**：有真实 GPU 时声明的 HEVC 解码、H.265 与 H.264 High RTP 能力只体现在能力查询接口（`canPlayType`、`decodingInfo`、`getCapabilities`）上；Linux 构建没有 HEVC 解码器，真正播放 HEVC 会失败，`createOffer()` 的 SDP 里也不会出现这些编解码。SwiftShader 会话不声明这些能力。

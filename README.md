@@ -52,6 +52,8 @@ bash scripts/fetch-assets.sh --pin    # pin its main, then commit third_party/as
 
 每个会话的浏览器通过 `wss://<host><BASE_PATH>/ws/cdp/<sessionId>` 暴露 CDP，用 API Key（菜单里的「API Keys」）认证，权限与创建它的账号相同。Python SDK 见 [`sdk/python`](sdk/python/README.md)。反向代理需要对 `/ws/cdp/` 开启 WebSocket 升级。
 
+会改写会话身份的 CDP 覆盖命令由网关直接回成功、不转给 Chrome：UA 与客户端提示、平台、语言、时区、CPU 核数、设备尺寸（`setDeviceMetricsOverride` 等）、开启触摸模拟、`setAutomationOverride`，以及改变窗口位置、尺寸或还原窗口的 `Browser.setWindowBounds`。Playwright 的 `viewport`、`locale`、`timezone_id`、`user_agent` 和 Puppeteer 的 `defaultViewport` 因此不生效，页面看到的始终是会话本身的窗口和身份；地理位置、`emulateMedia` 等其他覆盖照常转发。
+
 ## 本地构建镜像
 
 ```bash

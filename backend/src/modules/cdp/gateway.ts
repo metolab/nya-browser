@@ -35,9 +35,47 @@ type BridgeContext = {
   actorId: string;
   apiKeyId: string | null;
   ip: string;
+  /** Identity overrides already swallowed for this client (logged once each). */
+  swallowed: Set<string>;
 };
 
 type Filtered = { forward?: string; reply?: Record<string, unknown>; close?: boolean };
+
+/**
+ * Overrides that would contradict the session's emulated identity (UA and
+ * client hints, platform, locale, timezone, CPU count, screen and window
+ * geometry, touch, navigator.webdriver). They are acknowledged without
+ * reaching Chrome, so automation libraries keep working with their defaults.
+ */
+const IDENTITY_OVERRIDES = new Set([
+  'Emulation.setUserAgentOverride',
+  'Network.setUserAgentOverride',
+  'Emulation.setNavigatorOverrides',
+  'Emulation.setLocaleOverride',
+  'Emulation.setTimezoneOverride',
+  'Emulation.setHardwareConcurrencyOverride',
+  'Emulation.setDeviceMetricsOverride',
+  'Emulation.clearDeviceMetricsOverride',
+  'Emulation.setVisibleSize',
+]);
+/** Swallowed only when they switch the emulation on. */
+const IDENTITY_TOGGLES = new Set([
+  'Emulation.setTouchEmulationEnabled',
+  'Emulation.setEmitTouchEventsForMouse',
+  'Emulation.setAutomationOverride',
+]);
+
+function isIdentityOverride(method: string, params: Record<string, unknown> | undefined) {
+  if (IDENTITY_OVERRIDES.has(method)) return true;
+  if (IDENTITY_TOGGLES.has(method)) return params?.enabled === true;
+  if (method === 'Browser.setWindowBounds') {
+    // The window stays maximized: only that geometry is emulated.
+    const bounds = params?.bounds as Record<string, unknown> | undefined;
+    if (!bounds) return false;
+    return bounds.windowState === 'normal' || ['left', 'top', 'width', 'height'].some((key) => key in bounds);
+  }
+  return false;
+}
 
 function rejectUpgrade(socket: Duplex, status: number, error: string, code?: string) {
   if (socket.destroyed) return;
@@ -69,11 +107,18 @@ function clientIp(req: IncomingMessage) {
 /**
  * Keep remote agents from tearing down or redirecting the shared session:
  * Browser.close only drops this client, crash commands are refused, download
- * behavior always points at the session files directory, and WebAuthn stays
- * with the server while it holds the session's passkeys.
+ * behavior always points at the session files directory, WebAuthn stays with
+ * the server while it holds the session's passkeys, and identity overrides
+ * are swallowed.
  */
 function filterCommand(raw: string, ctx: BridgeContext): Filtered {
-  if (!raw.includes('Browser.') && !raw.includes('setDownloadBehavior') && !raw.includes('WebAuthn.')) {
+  if (
+    !raw.includes('Browser.') &&
+    !raw.includes('setDownloadBehavior') &&
+    !raw.includes('WebAuthn.') &&
+    !raw.includes('Emulation.') &&
+    !raw.includes('setUserAgentOverride')
+  ) {
     return { forward: raw };
   }
   let msg: { id?: number; sessionId?: string; method?: string; params?: Record<string, unknown> };
@@ -85,8 +130,15 @@ function filterCommand(raw: string, ctx: BridgeContext): Filtered {
   const ack = (body: Record<string, unknown>) => ({
     id: msg.id,
     ...(msg.sessionId ? { sessionId: msg.sessionId } : {}),
-    ...body,
+      ...body,
   });
+  if (msg.method && isIdentityOverride(msg.method, msg.params)) {
+    if (!ctx.swallowed.has(msg.method)) {
+      ctx.swallowed.add(msg.method);
+      logger.info({ sessionId: ctx.sessionId, target: ctx.label, actor: ctx.actor, method: msg.method }, 'cdp.override_swallowed');
+    }
+    return { reply: ack({ result: {} }) };
+  }
   if (msg.method?.startsWith('WebAuthn.') && getSession(ctx.sessionId)?.webauthn.enabled) {
     if (msg.method === 'WebAuthn.enable' || msg.method === 'WebAuthn.disable') return { reply: ack({ result: {} }) };
     return {
@@ -317,6 +369,7 @@ export async function handleCdpUpgrade(
       actorId: user.id,
       apiKeyId: apiKeyId || null,
       ip,
+      swallowed: new Set(),
     });
   });
 }

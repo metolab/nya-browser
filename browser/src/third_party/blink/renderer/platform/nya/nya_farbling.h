@@ -37,6 +37,9 @@ struct MediaDeviceSpoof {
   std::string kind;  // audioinput | audiooutput | videoinput
 };
 
+// --nya-fp-seed; nullopt when unset.
+PLATFORM_EXPORT std::optional<uint64_t> FarblingSeed();
+
 PLATFORM_EXPORT std::optional<unsigned> HardwareConcurrency();
 PLATFORM_EXPORT std::optional<float> DeviceMemory();
 

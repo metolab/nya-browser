@@ -71,6 +71,48 @@ index c60a437..c0ccb18 100644
    if (color_provider && !WebTestSupport::IsRunningWebTest()) {
      return SystemColorFromColorProvider(
          css_value_id, color_scheme, color_provider, can_expose_accent_color);
+diff --git a/ui/events/blink/web_input_event.cc b/ui/events/blink/web_input_event.cc
+index b79e356..c4ed138 100644
+--- a/ui/events/blink/web_input_event.cc
++++ b/ui/events/blink/web_input_event.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/notimplemented.h"
+ #include "build/build_config.h"
+@@ -43,6 +44,15 @@ blink::WebGestureEvent MakeWebGestureEventFromUIEvent(
+                                event.flags(), event.unique_touch_event_id());
+ }
+ 
++// Nya Windows emulation: a wheel notch scrolls three lines of 100/3 px on
++// Windows (web_input_event_builders_win.cc), not the 120 px X11 reports.
++bool NyaEmulatesWindowsWheel() {
++  static const bool emulates =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("nya-os") ==
++      "windows";
++  return emulates;
++}
++
+ }  // namespace
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -477,6 +487,13 @@ blink::WebMouseWheelEvent MakeWebMouseWheelEventFromUiEvent(
+       webkit_event.delta_x / MouseWheelEvent::kWheelDelta;
+   webkit_event.wheel_ticks_y =
+       webkit_event.delta_y / MouseWheelEvent::kWheelDelta;
++  if (!(event.flags() &
++        (ui::EF_PRECISION_SCROLLING_DELTA | ui::EF_SCROLL_BY_PAGE)) &&
++      NyaEmulatesWindowsWheel()) {
++    constexpr float kWindowsPixelsPerTick = 100.0f;
++    webkit_event.delta_x = webkit_event.wheel_ticks_x * kWindowsPixelsPerTick;
++    webkit_event.delta_y = webkit_event.wheel_ticks_y * kWindowsPixelsPerTick;
++  }
+   webkit_event.tilt_x = event.pointer_details().tilt_x;
+   webkit_event.tilt_y = event.pointer_details().tilt_y;
+   webkit_event.force = event.pointer_details().force;
 diff --git a/ui/events/keycodes/dom/dom_keyboard_layout_map_base.cc b/ui/events/keycodes/dom/dom_keyboard_layout_map_base.cc
 index 054e42a..5af1c99 100644
 --- a/ui/events/keycodes/dom/dom_keyboard_layout_map_base.cc

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nya automation probe</title>
+<style>
+  body { font: 14px/1.4 Arial, sans-serif; margin: 16px; }
+  #target { width: 240px; height: 120px; background: #eef; margin: 8px 0; }
+  #scroller { height: 2400px; }
+  pre { white-space: pre-wrap; word-break: break-all; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="status" data-ready="0" data-done="0">loading</div>
+<button id="btn" type="button">Click me</button>
+<input id="inp" type="text" autocomplete="off">
+<div id="target">hover target</div>
+<button id="phase-x11" type="button">phase x11</button>
+<button id="phase-eval" type="button">phase eval</button>
+<button id="finish" type="button">finish</button>
+<pre id="result"></pre>
+<div id="scroller"></div>
+<script src="automation.js"></script>
+</body>
+</html>
