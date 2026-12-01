@@ -63,6 +63,45 @@ RUN set -eux; \
       fonts-nanum \
       fonts-crosextra-carlito \
       fonts-crosextra-caladea \
+      fonts-beng-extra \
+      fonts-deva-extra \
+      fonts-droid-fallback \
+      fonts-freefont-ttf \
+      fonts-gargi \
+      fonts-gubbi \
+      fonts-gujr-extra \
+      fonts-guru-extra \
+      fonts-kacst \
+      fonts-kacst-one \
+      fonts-kalapi \
+      fonts-lao \
+      fonts-lklug-sinhala \
+      fonts-lohit-beng-assamese \
+      fonts-lohit-beng-bengali \
+      fonts-lohit-deva \
+      fonts-lohit-gujr \
+      fonts-lohit-guru \
+      fonts-lohit-knda \
+      fonts-lohit-mlym \
+      fonts-lohit-orya \
+      fonts-lohit-taml \
+      fonts-lohit-taml-classical \
+      fonts-lohit-telu \
+      fonts-nakula \
+      fonts-navilu \
+      fonts-noto-mono \
+      fonts-opensymbol \
+      fonts-orya-extra \
+      fonts-pagul \
+      fonts-sahadeva \
+      fonts-samyak \
+      fonts-sarai \
+      fonts-sil-abyssinica \
+      fonts-sil-padauk \
+      fonts-smc \
+      fonts-telu-extra \
+      fonts-thai-tlwg \
+      fonts-tibetan-machine \
       xvfb \
       x11vnc \
       openbox \
@@ -121,6 +160,17 @@ RUN set -eux; \
       iptables \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+# The fonts-* packages from fonts-beng-extra on, together with the Ubuntu
+# family (not in Debian), are the default font set of an Ubuntu desktop, which
+# detectors expect from a Linux browser.
+ARG UBUNTU_MIRROR=archive.ubuntu.com
+RUN set -eux; \
+    deb=fonts-ubuntu_0.869+git20240321-0ubuntu1_all.deb; \
+    curl -fsSL --retry 3 -o "/tmp/${deb}" "http://${UBUNTU_MIRROR}/ubuntu/pool/main/f/fonts-ubuntu/${deb}"; \
+    echo "52c09a231239029c0b53167d7dffd0c9d6a714d5eaf83e758fc15c9718e3b653  /tmp/${deb}" | sha256sum -c -; \
+    dpkg -i "/tmp/${deb}"; \
+    rm -f "/tmp/${deb}"
 
 COPY config/fonts.conf /etc/fonts/conf.d/99-nya.conf
 COPY config/fonts-windows-aliased.conf /etc/nya/fonts-windows-aliased.conf

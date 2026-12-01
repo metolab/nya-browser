@@ -1,7 +1,7 @@
 {
   "meta": {
     "browser": "Chrome/157.0.8103.78",
-    "collectedAt": "2026-11-18T08:30:22.003Z"
+    "collectedAt": "2026-12-01T04:02:07.550Z"
   },
   "metrics": {
     "ID-01": {
@@ -76,6 +76,8 @@
       "DejaVu Sans",
       "DejaVu Sans Mono",
       "DejaVu Serif",
+      "FreeSans",
+      "FreeSerif",
       "IPAGothic",
       "IPAMincho",
       "Liberation Mono",
@@ -91,6 +93,7 @@
       "SimSun",
       "Times",
       "Times New Roman",
+      "Ubuntu",
       "WenQuanYi Micro Hei",
       "WenQuanYi Zen Hei"
     ],

@@ -32,11 +32,11 @@
 | 每会话指纹配置 | `shared/src/types.ts` 的 `FingerprintConfig`；`backend/src/runtime/fingerprint.ts` | 种子、CPU/内存、GPU 型号、WebRTC、地理位置、字体库 |
 | 启动参数注入 | `backend/src/runtime/session/chromeConfig.ts` 的 `chromeArgs()` | `--nya-fp-seed`、`--nya-gpu-*`、`--nya-fonts`、`--nya-ua-brand=Google Chrome` 等 |
 | 参数下发到渲染进程 | 补丁 `001-build-switches`（`RenderProcessHostImpl` 的开关白名单） | 新增开关需加入该白名单 |
-| Windows 字体库 | 镜像内的真实 Windows 字体与 `backend/src/runtime/windowsFonts.ts`（按版本生成 fontconfig）；没有真实字体的镜像改用 `config/fonts-windows-aliased.conf`（Linux 字体别名成 Windows 字体名）加 `shared/src/windowsFontNames.ts` 的字体名过滤；补丁 `004-fonts` | 跟随 `os` 和 `windowsRelease` 自动选择，不可手动配置；Linux 会话只用全局 fontconfig 里的真实 Linux 字体 |
+| Windows 字体库 | 镜像内的真实 Windows 字体与 `backend/src/runtime/windowsFonts.ts`（按版本生成 fontconfig）；没有真实字体的镜像改用 `config/fonts-windows-aliased.conf`（Linux 字体别名成 Windows 字体名）加 `shared/src/windowsFontNames.ts` 的字体名过滤；补丁 `004-fonts` | 跟随 `os` 和 `windowsRelease` 自动选择，不可手动配置；Linux 会话只用全局 fontconfig 里的真实 Linux 字体（镜像装的是 Ubuntu 桌面的默认字体集） |
 | GPU 型号伪装 | 补丁 `006-webgl-webgpu`；`shared/src/gpuProfiles.ts` | 仅在 NVIDIA 同厂商内改型号，SwiftShader 不改 |
 | Google Chrome 品牌 | 补丁 `002-identity`（`user_agent_utils.cc`） | UA-CH brands 含 `Google Chrome` |
 | 网络语音 | 补丁 `008-speech` | Google 网络语音 |
-| Widevine | `scripts/install-widevine.sh` | 镜像内安装 CDM |
+| Widevine | `scripts/install-widevine.sh`；补丁 `007-media-webrtc` | 镜像内安装 CDM；Windows 会话按通过 VMP 的 Chrome 走隐私模式握手 |
 | Device-Memory 请求头 | 补丁 `002-identity` | 与 `navigator.deviceMemory` 一致 |
 | 媒体设备名 | `shared/src/mediaDevices.ts` | 按 OS、种子和语言自动生成，无手动配置：Windows 为 `麦克风 (Realtek(R) Audio)` 一类加 USB 摄像头，Linux 为 PulseAudio 声卡名加 V4L2 摄像头 |
 | 现有指纹 e2e | `scripts/e2e-fingerprint.mjs`、`e2e-fonts.mjs`、`e2e-gpu-params.mjs` | API 建会话，通过 CDP 跑探针，逐项 `check()` |
@@ -136,7 +136,7 @@ e2e 里 GFX 行的编号按采集分组：GFX-01 WebGL1、GFX-02 WebGL2（渲染
 |---|---|---|---|---|---|---|---|
 | MED-01 | 编解码支持矩阵 | `MediaSource.isTypeSupported`、`canPlayType`（H.264、HEVC、AV1、VP9、AAC、Opus） | 待测 | 以基准为准（Windows 有 Media Foundation，HEVC 通常可用） | 新补丁或 feature 开关 | exact | P2 |
 | MED-02 | 解码能力 | `MediaCapabilities.decodingInfo` 的 `supported`、`smooth`、`powerEfficient` | 软件解码 | 以基准为准 | 新补丁 | exact | P2 |
-| MED-03 | Widevine | `requestMediaKeySystemAccess('com.widevine.alpha', ...)` 及 robustness | 已安装 | 一致 | 已有 | exact | 已有 |
+| MED-03 | Widevine | `requestMediaKeySystemAccess('com.widevine.alpha', ...)` 及 robustness；`generateRequest()` 的第一条 message | 已安装；第一条 message 已按隐私模式模拟（Linux CDM 本身直接发出带明文设备证书的 license 请求） | 一致；第一条是 2 字节的 service certificate 请求（`08 04`） | 补丁 `007-media-webrtc` | exact | 已有 |
 | MED-04 | 语音列表 | `speechSynthesis.getVoices()` | 只有 Google 网络语音（补丁 `008-speech`） | Microsoft 本地语音（如 Huihui、Kangkang、Yaoyao、David、Zira、Mark，按系统语言）加 Google 网络语音 | 新补丁：本地语音列表注入；`speak()` 的行为另行评估 | set | P2 |
 | MED-05 | WebRTC 编解码能力 | `RTCRtpSender/RTCRtpReceiver.getCapabilities('video'/'audio')` | 待测 | 以基准为准 | 新补丁 | set | P2 |
 | MED-06 | 音频上下文参数 | `AudioContext` 的 `sampleRate`、`baseLatency`、`outputLatency`、`destination.maxChannelCount` | PulseAudio 或虚拟声卡的值 | 以基准为准（WASAPI） | 新补丁 | num | P2 |
@@ -263,7 +263,7 @@ Nya 自己新增的文件（`nya_farbling.{h,cc}`、`nya_canvas_noise.{h,cc}`、
 | `004-fonts` | 字体过滤、Windows 度量（Fontations scaler）、`queryLocalFonts()`、系统字体关键字 |
 | `005-system-ui-input` | 系统色、键盘布局、Windows 滚轮步进 |
 | `006-webgl-webgpu` | WebGL/WebGPU 型号伪装与 D3D11/D3D12 形态、GPU 进程初始化、WebGL 上传 2D canvas 时带噪声 |
-| `007-media-webrtc` | 媒体能力、设备列表与轨道名、WebRTC、WebCodecs、Web Audio 输出参数 |
+| `007-media-webrtc` | 媒体能力、设备列表与轨道名、WebRTC、WebCodecs、Web Audio 输出参数；Windows 会话的 Widevine 隐私模式（见下文） |
 | `008-speech` | 本地与网络语音 |
 | `009-x11-display-registry` | 多 X display 连接、事件源、窗口 |
 | `010-x11-clipboard` | 按 display 的剪贴板 |
@@ -301,6 +301,12 @@ Linux 版 Chromium（151 起，157 相同）的系统字体和 Web 字体都走 
 - 一致性：噪声作用在预乘的快照上，`getImageData` 只改写被扰动的像素，`toDataURL`、`toBlob`、`OffscreenCanvas.convertToBlob` 用扰动后的快照编码，所以多次读取、平移、1×1 与整块读取、编码再解码都一致；`putImageData` 回写后区域被扣除，不会叠加第二次。
 - 其他接口取 canvas 像素时把噪声烘焙进去：`createImageBitmap(canvas 或 OffscreenCanvas)`、`OffscreenCanvas.transferToImageBitmap()`（之后区域清空）、WebGL `texImage2D/texSubImage2D(canvas)`（走 CPU 上传）、WebGPU `copyExternalImageToTexture`、`new VideoFrame(canvas)`。2D `drawImage(canvas)` 不烘焙，只继承区域，所以噪声只加一次。
 - 已知缺口：`transferControlToOffscreen` 的占位 canvas、`captureStream()` 读到的是原始像素；WebGL 和音频本身不加噪声。
+
+**Widevine 隐私模式**（补丁 `007-media-webrtc`）：Windows 上的 Chrome 通过 VMP（Google 对浏览器二进制的签名），Widevine 走隐私模式，`generateRequest()` 的第一条 message 是 2 字节的 service certificate 请求（`08 04`），license 服务器回复证书、页面用 `update()` 交回后才发出 license 请求。Nya 的构建没有 VMP，Linux CDM 第一条就发出带明文设备证书的 license 请求（约 1.7 KB）。Iphey 在有真实 GPU 的 Windows 会话里据此给出 "inconsistent browser fingerprint (whale)"，让 EME 不可用时这条信号消失。Windows 会话里 `com.widevine.alpha` 的临时会话在页面没有调用 `setServerCertificate()` 时：
+
+- CDM 的 license 请求先扣住，页面收到的第一条 message 是 `08 04`。
+- `update()` 收到类型为 SERVICE_CERTIFICATE 的 SignedMessage 时，把里面的证书交给 CDM 校验（与 `setServerCertificate()` 相同），通过后 `update()` 完成，再放出扣住的 license 请求；证书无效时 `update()` 被拒绝，可以重试。其他内容照常交给 CDM。
+- 页面先调用过 `setServerCertificate()` 时不做处理。持久化会话和 Linux 会话不变。
 
 
 ### 4.4 后端
@@ -459,12 +465,14 @@ GFX 和 MED-HW 行需要宿主机有与基准同型号的 NVIDIA 显卡；没有
 14. **SwiftShader 会话**：真实 Windows 很少用 SwiftShader 渲染。这种组合只在表单里提示，不阻止；WebGL/WebGPU 与硬件媒体的伪装只在真实 NVIDIA 显卡上启用。
 15. **新文档的窗口尺寸**：Chromium 在 X11 下，新文档开始时 `outerWidth`/`outerHeight` 为 0，偶尔会短暂等于 `inner*`，`load` 之后才稳定。这在 linux 模式下同样存在，探针会等尺寸稳定后再读取。
 16. **外部依赖**：`scripts/e2e-fingerprint.mjs` 的 `hardware` 用例依赖 httpbin.org，网络慢时会超时，重跑即可。
+17. **Widevine 客户端 ID**：握手的形态按 Windows 模拟（见 4.3），但 Linux CDM 即使拿到 service certificate 也不加密客户端 ID，license 请求里的设备证书仍是明文，同机所有会话相同。只有把请求发给 license 服务器、能解开 Widevine 消息的一方才看得到。
+18. **Pixelscan 的 Linux 字体检查**：它用 canvas 画同一串字符并按图像去重，核心清单里有 Noto CJK 的 SC/JP/KR/HK 各地区变体。浏览器语言为中文、日文或韩文时，HarfBuzz 按该语言应用 `locl`，同一 TTC 里的各地区变体画出相同的字形，会被判为缺字体（"Masking detected"）。真实 Ubuntu 上同语言的 Chrome 也是这样；en-US 等语言的 Linux 会话 97 个字体全部命中。
 
 ## 8. 实现与验证记录
 
 ### 8.1 发布注意事项
 
-- `browser/CHROMIUM.sha256` 已更新为 157.0.8103.78 加 `browser/src` 与补丁 001 到 012 的构建。CI 构建镜像之前，必须先执行 `bash scripts/publish-chromium.sh` 上传 Chromium 包，否则镜像构建会因校验和不匹配而失败。
+- `browser/CHROMIUM.sha256` 已更新为 157.0.8103.78 加 `browser/src` 与补丁 001 到 015 的构建。CI 构建镜像之前，必须先执行 `bash scripts/publish-chromium.sh` 上传 Chromium 包，否则镜像构建会因校验和不匹配而失败。
 - Windows 字体放在私有仓库 `metolab/nya-browser-assets`，由 `scripts/fetch-assets.sh` 检出到 `third_party/assets/`（已加入 `.gitignore`），构建时复制到 `/opt/nya/winfonts`。没有这个目录时，Windows 会话退回 `--nya-fonts` 名称过滤加度量别名的方式。
 
 ### 8.2 测试结果
@@ -478,6 +486,9 @@ GFX 和 MED-HW 行需要宿主机有与基准同型号的 NVIDIA 显卡；没有
 | 本地 | `npm run test:unit` | 145 passed |
 | 本地 | `e2e-fonts.mjs` | 151 上通过，157 未重跑 |
 | 本地 | `e2e-fingerprint.mjs` | 32 项检查全部通过 |
+| 本地（补丁 001 到 015，Ubuntu 默认字体集） | `e2e-os.mjs`：linux、win11、win10、lifecycle | 109 PASS，0 FAIL，14 SKIP（Linux 快照按新字体更新） |
+| 本地与 GPU 测试机 | Widevine 握手（Shaka 测试 license 代理） | Windows 会话第一条 message 为 `08 04`，证书 `update()` 后发出 license 请求，5 个 key 均 usable；篡改的证书被拒绝后可重试；Linux 会话不变 |
+| GPU 测试机 | iphey、Pixelscan | iphey：Windows 3 轮、Linux 2 轮均为 Trustworthy；Pixelscan：Windows 与 en-US 的 Linux 会话为 No masking detected，zh-CN 的 Linux 会话见第 7 节第 18 条 |
 
 会话以前默认打开 google.com。约一半的会话里，这个标签页会让浏览器 UI 线程持续满载（进程内 GPU 加 SwiftShader 线程池一直在出帧），CDP 的 `Page.navigate`、`Runtime.evaluate` 全部超时。Chromium 151 的旧镜像同样能复现，与 Windows 伪装无关。新会话默认打开新标签页，本轮 `e2e-fingerprint.mjs` 没有再出现。
 

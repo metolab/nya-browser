@@ -57,6 +57,301 @@ index efc7246..96b47b2 100644
  
  #if BUILDFLAG(ENABLE_PLATFORM_HEVC)
  #if BUILDFLAG(PLATFORM_HAS_OPTIONAL_HEVC_DECODE_SUPPORT)
+diff --git a/third_party/blink/renderer/modules/encryptedmedia/media_key_session.cc b/third_party/blink/renderer/modules/encryptedmedia/media_key_session.cc
+index 4410756..96f2b29 100644
+--- a/third_party/blink/renderer/modules/encryptedmedia/media_key_session.cc
++++ b/third_party/blink/renderer/modules/encryptedmedia/media_key_session.cc
+@@ -64,6 +64,7 @@
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/instrumentation/instance_counters.h"
+ #include "third_party/blink/renderer/platform/network/mime/content_type.h"
++#include "third_party/blink/renderer/platform/nya/nya_farbling.h"
+ #include "third_party/blink/renderer/platform/timer.h"
+ #include "third_party/blink/renderer/platform/wtf/text/ascii_ctype.h"
+ 
+@@ -403,6 +404,77 @@ class SimpleResultPromise : public ContentDecryptionModuleResultPromise {
+   Member<MediaKeySession> session_;
+ };
+ 
++// Returns the SignedDrmCertificate carried by a Widevine SignedMessage of type
++// SERVICE_CERTIFICATE (what a license server answers a certificate request
++// with), or an empty span.
++static base::span<const uint8_t> NyaServiceCertificate(
++    base::span<const uint8_t> message) {
++  // Field 1 (type) = 5, then field 2 (msg) with a varint length.
++  if (message.size() < 4 || message[0] != 0x08 || message[1] != 0x05 ||
++      message[2] != 0x12) {
++    return {};
++  }
++  size_t length = 0;
++  size_t pos = 3;
++  for (int shift = 0; pos < message.size() && shift < 32; shift += 7) {
++    const uint8_t byte = message[pos++];
++    length |= static_cast<size_t>(byte & 0x7f) << shift;
++    if (!(byte & 0x80)) {
++      if (length == 0 || length > message.size() - pos) {
++        return {};
++      }
++      return message.subspan(pos, length);
++    }
++  }
++  return {};
++}
++
++// Completes an update() that answered the emulated certificate request once
++// the CDM has taken the certificate.
++class MediaKeySession::NyaPrivacyModeResult final
++    : public ContentDecryptionModuleResult {
++ public:
++  NyaPrivacyModeResult(MediaKeySession* session,
++                       ContentDecryptionModuleResult* update_result)
++      : session_(session), update_result_(update_result) {}
++
++  void Complete() override { session_->NyaCertificateSet(update_result_); }
++  void CompleteWithContentDecryptionModule(
++      std::unique_ptr<WebContentDecryptionModule>) override {
++    Fail();
++  }
++  void CompleteWithSession(
++      WebContentDecryptionModuleResult::SessionStatus) override {
++    Fail();
++  }
++  void CompleteWithKeyStatus(
++      WebEncryptedMediaKeyInformation::KeyStatus) override {
++    Fail();
++  }
++  void CompleteWithError(WebContentDecryptionModuleException exception_code,
++                         uint32_t system_code,
++                         const WebString& error_message) override {
++    session_->NyaCertificateFailed();
++    update_result_->CompleteWithError(exception_code, system_code,
++                                      error_message);
++  }
++
++  void Trace(Visitor* visitor) const override {
++    visitor->Trace(session_);
++    visitor->Trace(update_result_);
++    ContentDecryptionModuleResult::Trace(visitor);
++  }
++
++ private:
++  void Fail() {
++    CompleteWithError(kWebContentDecryptionModuleExceptionInvalidStateError, 0,
++                      "Unexpected completion.");
++  }
++
++  Member<MediaKeySession> session_;
++  Member<ContentDecryptionModuleResult> update_result_;
++};
++
+ MediaKeySession::MediaKeySession(ScriptState* script_state,
+                                  MediaKeys* media_keys,
+                                  WebEncryptedMediaSessionType session_type,
+@@ -584,6 +656,10 @@ void MediaKeySession::GenerateRequestTask(ContentDecryptionModuleResult* result,
+   // NOTE: Continue step 10 of MediaKeySession::generateRequest().
+   DVLOG(MEDIA_KEY_SESSION_LOG_LEVEL) << __func__ << "(" << this << ")";
+ 
++  if (NyaEmulatesPrivacyMode()) {
++    nya_privacy_mode_ = NyaPrivacyMode::kAwaitingCertificate;
++  }
++
+   // initializeNewSession() in Chromium will execute steps 10.1 to 10.9.
+   session_->InitializeNewSession(init_data_type, init_data_buffer->ByteSpan(),
+                                  result->Result());
+@@ -609,6 +685,13 @@ void MediaKeySession::FinishGenerateRequest() {
+   // 10.10.4 Run the Queue a "message" Event algorithm on the session,
+   //         providing message type and message.
+   //         (Done by the CDM.)
++  if (nya_privacy_mode_ == NyaPrivacyMode::kAwaitingCertificate) {
++    // A Widevine SignedMessage of type SERVICE_CERTIFICATE_REQUEST.
++    static constexpr uint8_t kServiceCertificateRequest[] = {0x08, 0x04};
++    async_event_queue_->EnqueueEvent(
++        FROM_HERE, *CreateMessageEvent(media::CdmMessageType::LICENSE_REQUEST,
++                                       kServiceCertificateRequest));
++  }
+   // 10.10.5 Resolve promise.
+   //         (Done by NewSessionResultPromise.)
+ }
+@@ -817,12 +900,54 @@ void MediaKeySession::UpdateTask(ContentDecryptionModuleResult* result,
+   // NOTE: Continue step 6 of MediaKeySession::update().
+   DVLOG(MEDIA_KEY_SESSION_LOG_LEVEL) << __func__ << "(" << this << ")";
+ 
++  if (nya_privacy_mode_ == NyaPrivacyMode::kAwaitingCertificate &&
++      media_keys_) {
++    base::span<const uint8_t> certificate =
++        NyaServiceCertificate(sanitized_response->ByteSpan());
++    if (!certificate.empty()) {
++      nya_privacy_mode_ = NyaPrivacyMode::kSettingCertificate;
++      media_keys_->ContentDecryptionModule()->SetServerCertificate(
++          certificate,
++          MakeGarbageCollected<NyaPrivacyModeResult>(this, result)->Result());
++      return;
++    }
++  }
++
+   // update() in Chromium will execute steps 6.1 through 6.8.
+   session_->Update(sanitized_response->ByteSpan(), result->Result());
+ 
+   // Last step (6.8.2 Resolve promise) will be done when |result| is resolved.
+ }
+ 
++bool MediaKeySession::NyaEmulatesPrivacyMode() const {
++  return nya::EmulatesWindows() && config_.key_system == "com.widevine.alpha" &&
++         session_type_ == WebEncryptedMediaSessionType::kTemporary &&
++         media_keys_ && !media_keys_->NyaHasServerCertificate();
++}
++
++void MediaKeySession::NyaCertificateSet(
++    ContentDecryptionModuleResult* update_result) {
++  nya_privacy_mode_ = NyaPrivacyMode::kOff;
++  if (is_closing_ || is_closed_) {
++    nya_held_messages_.clear();
++    update_result->CompleteWithError(
++        kWebContentDecryptionModuleExceptionInvalidStateError, 0,
++        "The session is already closed.");
++    return;
++  }
++  for (MediaKeyMessageEvent* event : nya_held_messages_) {
++    async_event_queue_->EnqueueEvent(FROM_HERE, *event);
++  }
++  nya_held_messages_.clear();
++  update_result->Complete();
++}
++
++void MediaKeySession::NyaCertificateFailed() {
++  if (nya_privacy_mode_ == NyaPrivacyMode::kSettingCertificate) {
++    nya_privacy_mode_ = NyaPrivacyMode::kAwaitingCertificate;
++  }
++}
++
+ ScriptPromise<IDLUndefined> MediaKeySession::close(
+     ScriptState* script_state,
+     ExceptionState& exception_state) {
+@@ -974,6 +1099,17 @@ void MediaKeySession::OnSessionMessage(media::CdmMessageType message_type,
+   // Verify that 'message' not fired before session initialization is complete.
+   DCHECK(is_callable_);
+ 
++  MediaKeyMessageEvent* event = CreateMessageEvent(message_type, message);
++  if (nya_privacy_mode_ != NyaPrivacyMode::kOff) {
++    nya_held_messages_.push_back(event);
++    return;
++  }
++  async_event_queue_->EnqueueEvent(FROM_HERE, *event);
++}
++
++MediaKeyMessageEvent* MediaKeySession::CreateMessageEvent(
++    media::CdmMessageType message_type,
++    base::span<const uint8_t> message) {
+   // From https://w3c.github.io/encrypted-media/#queue-message:
+   // The following steps are run:
+   // 1. Let the session be the specified MediaKeySession object.
+@@ -1003,7 +1139,7 @@ void MediaKeySession::OnSessionMessage(media::CdmMessageType message_type,
+   MediaKeyMessageEvent* event =
+       MediaKeyMessageEvent::Create(event_type_names::kMessage, init);
+   event->SetTarget(this);
+-  async_event_queue_->EnqueueEvent(FROM_HERE, *event);
++  return event;
+ }
+ 
+ void MediaKeySession::OnSessionClosed(media::CdmSessionClosedReason reason) {
+@@ -1167,6 +1303,7 @@ void MediaKeySession::Trace(Visitor* visitor) const {
+   visitor->Trace(key_statuses_map_);
+   visitor->Trace(closed_promise_);
+   visitor->Trace(action_timer_);
++  visitor->Trace(nya_held_messages_);
+   EventTarget::Trace(visitor);
+   ExecutionContextLifecycleObserver::Trace(visitor);
+ }
+diff --git a/third_party/blink/renderer/modules/encryptedmedia/media_key_session.h b/third_party/blink/renderer/modules/encryptedmedia/media_key_session.h
+index 09543bd..dfd3884 100644
+--- a/third_party/blink/renderer/modules/encryptedmedia/media_key_session.h
++++ b/third_party/blink/renderer/modules/encryptedmedia/media_key_session.h
+@@ -40,6 +40,7 @@
+ #include "third_party/blink/renderer/modules/encryptedmedia/media_key_status_map.h"
+ #include "third_party/blink/renderer/modules/event_target_modules.h"
+ #include "third_party/blink/renderer/platform/heap/collection_support/heap_deque.h"
++#include "third_party/blink/renderer/platform/heap/collection_support/heap_vector.h"
+ #include "third_party/blink/renderer/platform/heap/garbage_collected.h"
+ #include "third_party/blink/renderer/platform/heap/prefinalizer.h"
+ #include "third_party/blink/renderer/platform/timer.h"
+@@ -54,6 +55,7 @@ namespace blink {
+ class DOMException;
+ class EventQueue;
+ class ExceptionState;
++class MediaKeyMessageEvent;
+ class MediaKeys;
+ 
+ // References are held by JS only. However, even if all JS references are
+@@ -123,10 +125,23 @@ class MediaKeySession final
+ 
+  private:
+   class PendingAction;
++  class NyaPrivacyModeResult;
+   friend class NewSessionResultPromise;
+   friend class LoadSessionResultPromise;
+   friend class CloseSessionResultPromise;
+ 
++  // Nya Windows emulation: Widevine in Chrome on Windows passes Verified Media
++  // Path and so runs in privacy mode: without a server certificate the first
++  // message asks for one, and the license request follows the certificate.
++  // The Linux CDM sends its license request, device certificate included,
++  // straight away; it is held back until the page answers with a certificate.
++  enum class NyaPrivacyMode { kOff, kAwaitingCertificate, kSettingCertificate };
++  bool NyaEmulatesPrivacyMode() const;
++  void NyaCertificateSet(ContentDecryptionModuleResult* update_result);
++  void NyaCertificateFailed();
++  MediaKeyMessageEvent* CreateMessageEvent(media::CdmMessageType message_type,
++                                           base::span<const uint8_t> message);
++
+   void Dispose();
+ 
+   void ActionTimerFired(TimerBase*);
+@@ -179,6 +194,9 @@ class MediaKeySession final
+ 
+   HeapDeque<Member<PendingAction>> pending_actions_;
+   HeapTaskRunnerTimer<MediaKeySession> action_timer_;
++
++  NyaPrivacyMode nya_privacy_mode_ = NyaPrivacyMode::kOff;
++  HeapVector<Member<MediaKeyMessageEvent>> nya_held_messages_;
+ };
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/modules/encryptedmedia/media_keys.cc b/third_party/blink/renderer/modules/encryptedmedia/media_keys.cc
+index d53a315..01d7f05 100644
+--- a/third_party/blink/renderer/modules/encryptedmedia/media_keys.cc
++++ b/third_party/blink/renderer/modules/encryptedmedia/media_keys.cc
+@@ -137,6 +137,7 @@ class SetCertificateResultPromise
+     if (!IsValidToFulfillPromise())
+       return;
+ 
++    media_keys_->NyaSetHasServerCertificate();
+     Resolve<IDLBoolean>(true);
+   }
+ 
+diff --git a/third_party/blink/renderer/modules/encryptedmedia/media_keys.h b/third_party/blink/renderer/modules/encryptedmedia/media_keys.h
+index 1b7f0ce..16cc0ce 100644
+--- a/third_party/blink/renderer/modules/encryptedmedia/media_keys.h
++++ b/third_party/blink/renderer/modules/encryptedmedia/media_keys.h
+@@ -103,6 +103,10 @@ class MediaKeys : public ScriptWrappable,
+ 
+   WebContentDecryptionModule* ContentDecryptionModule();
+ 
++  // Whether setServerCertificate() succeeded on this object.
++  bool NyaHasServerCertificate() const { return nya_has_server_certificate_; }
++  void NyaSetHasServerCertificate() { nya_has_server_certificate_ = true; }
++
+   void Trace(Visitor*) const override;
+ 
+   // ExecutionContextLifecycleObserver implementation.
+@@ -143,6 +147,8 @@ class MediaKeys : public ScriptWrappable,
+   // object will be prevented until the setMediaKeys() completes.
+   bool reserved_for_media_element_;
+ 
++  bool nya_has_server_certificate_ = false;
++
+   HeapDeque<Member<PendingAction>> pending_actions_;
+   HeapTaskRunnerTimer<MediaKeys> timer_;
+ };
 diff --git a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc b/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
 index e38a8d4..2492055 100644
 --- a/third_party/blink/renderer/modules/media_capabilities/media_capabilities.cc
