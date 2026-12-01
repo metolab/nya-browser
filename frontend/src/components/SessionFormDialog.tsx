@@ -511,7 +511,7 @@ export default function SessionFormDialog({
                   {os === 'windows' && (
                     <p className="text-xs text-muted-foreground sm:col-span-2">
                       UA、navigator.platform 和 UA-CH 报告为 Windows，字体自动换成所选版本的 Windows 字体库。建议配合真实 NVIDIA
-                      显卡使用，SwiftShader 在真实 Windows 上很少见。修改后会话需要重启。
+                      显卡使用，SwiftShader 在真实 Windows 上很少见。Widevine 加密内容（Netflix 等）无法播放。修改后会话需要重启。
                     </p>
                   )}
                 </div>

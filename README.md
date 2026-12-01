@@ -25,7 +25,7 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
 
 新建会话不填的项取以下默认值：
 
-- 系统：Windows 11 伪装（Linux 需显式选择）。旧库里没有系统字段的会话仍按 Linux 运行。
+- 系统：Windows 11 伪装（Linux 需显式选择）。旧库里没有系统字段的会话仍按 Linux 运行。Windows 会话不能播放 Widevine 加密内容：license 请求按 Windows 的形态加密客户端 ID，license 服务器会拒绝（见 `docs/windows-emulation.md` 4.3）。
 - WebRTC：`offline`（API 可用，没有任何 ICE 候选）。
 - 时区和语言：Asia/Shanghai（UTC+8）、zh-CN，不随代理出口变化。
 - 显卡、CPU 和内存：留空时创建会话按显卡档位和常见占比一起随机抽取（例如 GTX 1650 多配 4～6 核 / 8～16 GB，RTX 4090 多配 16～32 核 / 32 GB）；只指定其中一部分时，其余的按已指定的值搭配。选 `native` 则不伪装显卡。
