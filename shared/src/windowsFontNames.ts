@@ -14,6 +14,7 @@ export const WIN10_CORE_FONTS = [
   'Corbel',
   'Courier New',
   'Ebrima',
+  'Franklin Gothic',
   'Franklin Gothic Medium',
   'Gabriola',
   'Gadugi',
